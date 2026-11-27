@@ -1,0 +1,10 @@
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\bin\Release\net48\RepoModManager.exe.config
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\bin\Release\net48\RepoModManager.exe
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\bin\Release\net48\RepoModManager.pdb
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.csproj.AssemblyReference.cache
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.GeneratedMSBuildEditorConfig.editorconfig
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.AssemblyInfoInputs.cache
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.AssemblyInfo.cs
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.csproj.CoreCompileInputs.cache
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.exe
+D:\Drive\Backup_PC\Games\REPO\repo_mods_git\Instalador\obj\Release\net48\RepoModManager.pdb
