@@ -15,8 +15,20 @@ namespace RepoModManager
         public long CommitTimestampUtc { get; set; } = 0;
     }
 
+    internal sealed class ResumoSyncAssinado
+    {
+        public bool Gerado { get; set; }
+        public string CaminhoArquivo { get; set; } = "";
+        public string PackHash { get; set; } = "";
+        public long PackTimestampUtc { get; set; }
+        public int QuantidadeDlls { get; set; }
+    }
+
     internal static class SyncConfigService
     {
+        private const string PastaConfigBackup = "ConfigBackup";
+        private const int MaxBackupsConfigMantidos = 5;
+
         public static string CaminhoManifestoLocal(string pastaJogo)
         {
             return Path.Combine(pastaJogo, AppConfig.PastaDadosInternos, AppConfig.ArquivoManifesto);
@@ -27,9 +39,19 @@ namespace RepoModManager
             return Path.Combine(pastaJogo, AppConfig.PastaDadosInternos, AppConfig.PastaConfigBase);
         }
 
+        public static string CaminhoPastaConfigBackup(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaDadosInternos, PastaConfigBackup);
+        }
+
         public static string CaminhoSyncAssinado(string pastaJogo)
         {
             return Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "cache", AppConfig.ArquivoSyncAssinado);
+        }
+
+        public static string CaminhoWhitelistHost(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "cache", AppConfig.ArquivoWhitelistHost);
         }
 
         public static string ExtrairCaminhoRelativoDoZip(string entryFullName)
@@ -73,6 +95,73 @@ namespace RepoModManager
             string norm = caminhoRelativo.Replace('\\', '/');
             return norm.StartsWith(AppConfig.PastaBepInEx + "/config/", StringComparison.OrdinalIgnoreCase) &&
                    norm.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ============================================================
+        // BACKUP AUTOMATICO DE CONFIGS (ANTES DE ATUALIZAR OU SINCRONIZAR)
+        // ============================================================
+        public static string CriarBackupConfigsLocais(string pastaJogo, bool permitirFallbackGavetaOff = true)
+        {
+            if (string.IsNullOrEmpty(pastaJogo))
+                return null;
+
+            string origemConfig = null;
+            string configRaiz = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "config");
+            string configGaveta = Path.Combine(pastaJogo, AppConfig.PastaNossoOff, AppConfig.PastaBepInEx, "config");
+
+            bool raizEhBaseVazia = GameStorageService.RaizEhApenasBaseVazia(pastaJogo);
+
+            if (!raizEhBaseVazia && PastaTemArquivos(configRaiz))
+            {
+                origemConfig = configRaiz;
+            }
+            else if (permitirFallbackGavetaOff && PastaTemArquivos(configGaveta))
+            {
+                origemConfig = configGaveta;
+            }
+            else if (PastaTemArquivos(configRaiz))
+            {
+                origemConfig = configRaiz;
+            }
+
+            if (string.IsNullOrEmpty(origemConfig))
+                return null;
+
+            string pastaBackups = CaminhoPastaConfigBackup(pastaJogo);
+            Directory.CreateDirectory(pastaBackups);
+
+            string nomeSnapshot = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss", CultureInfo.InvariantCulture);
+            string destinoSnapshot = Path.Combine(pastaBackups, nomeSnapshot);
+            if (Directory.Exists(destinoSnapshot))
+                destinoSnapshot += "_" + Guid.NewGuid().ToString("N").Substring(0, 4);
+
+            GameStorageService.CopiarDiretorioRecursivo(origemConfig, destinoSnapshot);
+            LimparBackupsConfigsAntigos(pastaBackups);
+
+            return destinoSnapshot;
+        }
+
+        private static bool PastaTemArquivos(string pasta)
+        {
+            return !string.IsNullOrEmpty(pasta) &&
+                   Directory.Exists(pasta) &&
+                   Directory.GetFiles(pasta, "*.*", SearchOption.AllDirectories).Length > 0;
+        }
+
+        private static void LimparBackupsConfigsAntigos(string pastaBackups)
+        {
+            try
+            {
+                var snapshots = Directory.GetDirectories(pastaBackups)
+                    .OrderByDescending(d => Path.GetFileName(d), StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                for (int i = MaxBackupsConfigMantidos; i < snapshots.Count; i++)
+                {
+                    try { Directory.Delete(snapshots[i], true); } catch { }
+                }
+            }
+            catch { }
         }
 
         // ============================================================
@@ -251,14 +340,15 @@ namespace RepoModManager
             GerarArquivoSyncAssinado(pastaJogo, commitSha, timestampUtc, manifesto);
         }
 
-        public static void GerarArquivoSyncAssinado(
+        public static ResumoSyncAssinado GerarArquivoSyncAssinado(
             string pastaJogo,
             string commitSha,
             long timestampUtc,
             Dictionary<string, string> manifesto)
         {
+            var resumo = new ResumoSyncAssinado();
             if (string.IsNullOrEmpty(pastaJogo) || manifesto == null || manifesto.Count == 0)
-                return;
+                return resumo;
 
             var entradasOrdenadas = manifesto
                 .Select(kv => new KeyValuePair<string, string>(
@@ -291,12 +381,14 @@ namespace RepoModManager
                 "CommitSha=" + (commitSha ?? "")
             };
 
+            int qtdDlls = 0;
             foreach (var par in entradasOrdenadas)
             {
                 if (par.Key.StartsWith(AppConfig.PastaBepInEx + "/plugins/", StringComparison.OrdinalIgnoreCase) &&
                     par.Key.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
                 {
                     linhasPayload.Add("Dll=" + par.Value + "|" + par.Key);
+                    qtdDlls++;
                 }
             }
 
@@ -309,6 +401,67 @@ namespace RepoModManager
                 Directory.CreateDirectory(dir);
 
             File.WriteAllText(caminhoDestino, payload + "\nSig=" + assinatura + "\n", AppConfig.Utf8SemBom);
+
+            resumo.Gerado = true;
+            resumo.CaminhoArquivo = caminhoDestino;
+            resumo.PackHash = packHash;
+            resumo.PackTimestampUtc = timestampUtc;
+            resumo.QuantidadeDlls = qtdDlls;
+            return resumo;
+        }
+
+        public static string GarantirArquivoWhitelistHost(string pastaJogo)
+        {
+            string caminho = CaminhoWhitelistHost(pastaJogo);
+            string dir = Path.GetDirectoryName(caminho);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            if (!File.Exists(caminho))
+            {
+                File.WriteAllLines(caminho, new[]
+                {
+                    "# Whitelist secreta do Host (lida somente pelo CheckLib no seu PC)",
+                    "# Um mod permitido por linha: nome da .dll, nome sem .dll, subpasta, GUID ou Nome do plugin",
+                    "# Linhas iniciadas com # ou ; sao ignoradas",
+                    "# Exemplos:",
+                    "# MeuModVisual.dll",
+                    "# com.autor.modclient"
+                }, AppConfig.Utf8SemBom);
+            }
+
+            return caminho;
+        }
+
+        public static void RegistrarConfigBaseSeIgualAoRemoto(string pastaJogo, string caminhoRelativo, string caminhoDisco)
+        {
+            if (!EhArquivoConfigBepInEx(caminhoRelativo) || !File.Exists(caminhoDisco))
+                return;
+
+            string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
+            string dirBase = Path.GetDirectoryName(caminhoBase);
+            if (!string.IsNullOrEmpty(dirBase))
+                Directory.CreateDirectory(dirBase);
+
+            File.Copy(caminhoDisco, caminhoBase, true);
+        }
+
+        public static void GarantirConfigBaseSeAusenteEIgual(string pastaJogo, string caminhoRelativo, string shaRemoto)
+        {
+            if (!EhArquivoConfigBepInEx(caminhoRelativo))
+                return;
+
+            string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
+            if (File.Exists(caminhoBase))
+                return;
+
+            string caminhoDisco = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
+            if (!File.Exists(caminhoDisco))
+                return;
+
+            string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
+            if (string.Equals(shaDisco, shaRemoto, StringComparison.OrdinalIgnoreCase))
+                RegistrarConfigBaseSeIgualAoRemoto(pastaJogo, caminhoRelativo, caminhoDisco);
         }
 
         private static string CalcularHmacSha256Hex(string texto, string chave)
@@ -327,7 +480,7 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // MERGE DE .CFG (PRIORIDADE DO GITHUB AO EDITAR/REMOVER; PRESERVA SO-AMIGO)
+        // MERGE 3-VIAS DE .CFG (PRIORIDADE DO GITHUB; FALLBACK # Default value)
         // ============================================================
         public static bool AplicarArquivoBaixadoComMerge(string pastaJogo, string caminhoRelativo, byte[] bytesRemotos)
         {
@@ -342,21 +495,18 @@ namespace RepoModManager
                 return false;
             }
 
-            string textoRemoto = Encoding.UTF8.GetString(bytesRemotos);
-            if (textoRemoto.Length > 0 && textoRemoto[0] == '\uFEFF')
-                textoRemoto = textoRemoto.Substring(1);
-
+            string textoRemoto = LimparBom(Encoding.UTF8.GetString(bytesRemotos));
             string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
-            bool preservouAlgoDoAmigo = false;
+            bool preservouAlgoDoUsuario = false;
 
-            if (File.Exists(destinoFinal) && File.Exists(caminhoBase))
+            if (File.Exists(destinoFinal))
             {
-                string textoBase = File.ReadAllText(caminhoBase, Encoding.UTF8);
+                string textoBase = File.Exists(caminhoBase) ? File.ReadAllText(caminhoBase, Encoding.UTF8) : null;
                 string textoLocal = File.ReadAllText(destinoFinal, Encoding.UTF8);
 
                 string mesclado = MesclarCfgBepInEx(textoBase, textoLocal, textoRemoto, out int qtdPreservada);
                 File.WriteAllText(destinoFinal, mesclado, AppConfig.Utf8SemBom);
-                preservouAlgoDoAmigo = qtdPreservada > 0;
+                preservouAlgoDoUsuario = qtdPreservada > 0;
             }
             else
             {
@@ -368,17 +518,68 @@ namespace RepoModManager
                 Directory.CreateDirectory(dirBase);
             File.WriteAllText(caminhoBase, textoRemoto, AppConfig.Utf8SemBom);
 
-            return preservouAlgoDoAmigo;
+            return preservouAlgoDoUsuario;
+        }
+
+        public static int AplicarMergePosExtracaoZip(
+            string pastaJogo,
+            string pastaBackupConfigs,
+            string pastaBackupBase,
+            Action<string, string> aoLog)
+        {
+            if (string.IsNullOrEmpty(pastaBackupConfigs) || !Directory.Exists(pastaBackupConfigs))
+                return 0;
+
+            string pastaCfgDestino = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "config");
+            if (!Directory.Exists(pastaCfgDestino))
+                return 0;
+
+            int configsPreservadas = 0;
+
+            foreach (string arquivoExtraido in Directory.GetFiles(pastaCfgDestino, "*.cfg", SearchOption.AllDirectories))
+            {
+                string relDentroConfig = GameStorageService.ObterCaminhoRelativo(pastaCfgDestino, arquivoExtraido);
+                string arquivoLocalAntigo = Path.Combine(pastaBackupConfigs, relDentroConfig);
+
+                if (!File.Exists(arquivoLocalAntigo))
+                    continue;
+
+                string textoRemoto = File.ReadAllText(arquivoExtraido, Encoding.UTF8);
+                string textoLocal = File.ReadAllText(arquivoLocalAntigo, Encoding.UTF8);
+
+                string textoBase = null;
+                if (!string.IsNullOrEmpty(pastaBackupBase))
+                {
+                    string arquivoBaseAntigo = Path.Combine(pastaBackupBase, AppConfig.PastaBepInEx, "config", relDentroConfig);
+                    if (File.Exists(arquivoBaseAntigo))
+                        textoBase = File.ReadAllText(arquivoBaseAntigo, Encoding.UTF8);
+                }
+
+                string mesclado = MesclarCfgBepInEx(textoBase, textoLocal, textoRemoto, out int qtdPreservada);
+                if (qtdPreservada > 0)
+                {
+                    File.WriteAllText(arquivoExtraido, mesclado, AppConfig.Utf8SemBom);
+                    configsPreservadas++;
+                    aoLog?.Invoke("CFG", "Config mesclada (mantidos seus ajustes): " + Path.GetFileName(arquivoExtraido));
+                }
+            }
+
+            return configsPreservadas;
         }
 
         private static string MesclarCfgBepInEx(string textoBase, string textoLocal, string textoRemoto, out int opcoesPreservadas)
         {
             opcoesPreservadas = 0;
 
-            var mapaBase = LerChavesCfg(textoBase);
-            var mapaLocal = LerChavesCfg(textoLocal);
+            Dictionary<string, string> mapaBase = null;
+            if (!string.IsNullOrEmpty(textoBase))
+                LerChavesEDefaultsCfg(textoBase, out mapaBase, out _);
 
-            string[] linhasRemotas = textoRemoto.Replace("\r\n", "\n").Split('\n');
+            LerChavesEDefaultsCfg(textoLocal, out var mapaLocal, out _);
+            LerChavesEDefaultsCfg(textoRemoto, out _, out var mapaDefaultsRemoto);
+
+            string remotoNormalizado = NormalizarQuebras(LimparBom(textoRemoto));
+            string[] linhasRemotas = remotoNormalizado.Split('\n');
             var resultado = new List<string>(linhasRemotas.Length);
             string secaoAtual = "";
 
@@ -410,20 +611,37 @@ namespace RepoModManager
                 string valorRemoto = linhaOriginal.Substring(idxIgual + 1).Trim();
                 string idCompleto = secaoAtual + "\n" + chave;
 
-                bool temBase = mapaBase.TryGetValue(idCompleto, out string valorBase);
-                bool temLocal = mapaLocal.TryGetValue(idCompleto, out string valorLocal);
-
-                if (temBase && temLocal)
+                if (mapaLocal.TryGetValue(idCompleto, out string valorLocal) &&
+                    !ValoresCfgEquivalentes(valorLocal, valorRemoto))
                 {
-                    bool amigoMudou = !string.Equals(valorLocal, valorBase, StringComparison.Ordinal);
-                    bool githubMudou = !string.Equals(valorRemoto, valorBase, StringComparison.Ordinal);
+                    bool temBase = false;
+                    string valorBase = null;
 
-                    if (amigoMudou && !githubMudou)
+                    if (mapaBase != null && mapaBase.TryGetValue(idCompleto, out valorBase))
                     {
-                        string prefixo = linhaOriginal.Substring(0, idxIgual + 1);
-                        resultado.Add(prefixo + " " + valorLocal);
-                        opcoesPreservadas++;
-                        continue;
+                        temBase = true;
+                    }
+                    else if (mapaDefaultsRemoto.TryGetValue(idCompleto, out valorBase))
+                    {
+                        // Fallback quando a .cfg subiu pela primeira vez sem ConfigBase anterior:
+                        // usa o "# Default value:" oficial do BepInEx como referencia.
+                        temBase = true;
+                    }
+
+                    if (temBase)
+                    {
+                        bool usuarioMudou = !ValoresCfgEquivalentes(valorLocal, valorBase);
+                        bool githubMudou = !ValoresCfgEquivalentes(valorRemoto, valorBase);
+
+                        // So preserva o ajuste local se o GitHub NAO mudou essa opcao.
+                        // Se o GitHub mudou (mesmo que o usuario tambem tenha mudado), o GitHub vence.
+                        if (usuarioMudou && !githubMudou)
+                        {
+                            string prefixo = linhaOriginal.Substring(0, idxIgual + 1);
+                            resultado.Add(string.IsNullOrEmpty(valorLocal) ? prefixo : prefixo + " " + valorLocal);
+                            opcoesPreservadas++;
+                            continue;
+                        }
                     }
                 }
 
@@ -433,33 +651,94 @@ namespace RepoModManager
             return string.Join(Environment.NewLine, resultado);
         }
 
-        private static Dictionary<string, string> LerChavesCfg(string conteudo)
+        private static void LerChavesEDefaultsCfg(
+            string conteudo,
+            out Dictionary<string, string> mapaValores,
+            out Dictionary<string, string> mapaDefaults)
         {
-            var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string[] linhas = conteudo.Replace("\r\n", "\n").Split('\n');
+            mapaValores = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            mapaDefaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            if (string.IsNullOrEmpty(conteudo))
+                return;
+
+            string[] linhas = NormalizarQuebras(LimparBom(conteudo)).Split('\n');
             string secaoAtual = "";
+            string defaultPendente = null;
 
             foreach (string linha in linhas)
             {
                 string trim = linha.Trim();
-                if (trim.Length == 0 || trim.StartsWith("#") || trim.StartsWith(";"))
+                if (trim.Length == 0)
+                {
+                    defaultPendente = null;
                     continue;
+                }
+
+                if (trim.StartsWith("#") || trim.StartsWith(";"))
+                {
+                    if (trim.StartsWith("# Default value:", StringComparison.OrdinalIgnoreCase))
+                        defaultPendente = trim.Substring("# Default value:".Length).Trim();
+                    continue;
+                }
 
                 if (trim.StartsWith("[") && trim.EndsWith("]"))
                 {
                     secaoAtual = trim.Substring(1, trim.Length - 2).Trim();
+                    defaultPendente = null;
                     continue;
                 }
 
                 int idxIgual = linha.IndexOf('=');
-                if (idxIgual <= 0) continue;
+                if (idxIgual <= 0)
+                {
+                    defaultPendente = null;
+                    continue;
+                }
 
                 string chave = linha.Substring(0, idxIgual).Trim();
                 string valor = linha.Substring(idxIgual + 1).Trim();
-                mapa[secaoAtual + "\n" + chave] = valor;
+                string idCompleto = secaoAtual + "\n" + chave;
+
+                mapaValores[idCompleto] = valor;
+                if (defaultPendente != null)
+                    mapaDefaults[idCompleto] = defaultPendente;
+
+                defaultPendente = null;
+            }
+        }
+
+        private static bool ValoresCfgEquivalentes(string a, string b)
+        {
+            string na = (a ?? "").Trim();
+            string nb = (b ?? "").Trim();
+
+            if (string.Equals(na, nb, StringComparison.Ordinal))
+                return true;
+
+            if (bool.TryParse(na, out bool ba) && bool.TryParse(nb, out bool bb))
+                return ba == bb;
+
+            const NumberStyles estiloNum = NumberStyles.Float;
+            if (decimal.TryParse(na, estiloNum, CultureInfo.InvariantCulture, out decimal da) &&
+                decimal.TryParse(nb, estiloNum, CultureInfo.InvariantCulture, out decimal db))
+            {
+                return da == db;
             }
 
-            return mapa;
+            return false;
+        }
+
+        private static string LimparBom(string texto)
+        {
+            if (!string.IsNullOrEmpty(texto) && texto[0] == '\uFEFF')
+                return texto.Substring(1);
+            return texto ?? "";
+        }
+
+        private static string NormalizarQuebras(string texto)
+        {
+            return texto.Replace("\r\n", "\n").Replace("\r", "\n");
         }
 
         public static void RemoverArquivoObsoleto(string pastaJogo, string caminhoRelativo, Action<string, string> aoLogRemocao)

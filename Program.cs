@@ -35,6 +35,7 @@ namespace RepoModManager
         // Deve ser identica a SyncSecretKey dentro do CheckLib.dll
         public const string ChaveAssinaturaSync = "NS_R3P0_Ch3ckL1b_2026#9f4a2c8e";
         public const string ArquivoSyncAssinado = "net_sync.dat";
+        public const string ArquivoWhitelistHost = "host_allow.cfg";
         // ============================================================
 
         public const string SteamAppId = "3241660";
@@ -51,6 +52,26 @@ namespace RepoModManager
         public const int LimiteArquivosDownloadIndividual = 25;
 
         public static readonly UTF8Encoding Utf8SemBom = new UTF8Encoding(false);
+
+        // Validacao da senha ADM sem expor o texto puro no binario
+        private static readonly byte[] AdminMask = { 0x5A, 0x3C, 0x71, 0x29, 0x4F, 0x66 };
+        private static readonly byte[] AdminToken = { 0x34, 0x53, 0x1E, 0x4B, 0x7B, 0x55 };
+
+        public static bool ValidarSenhaAdmin(string senhaDigitada)
+        {
+            if (string.IsNullOrEmpty(senhaDigitada))
+                return false;
+
+            byte[] bytes = Encoding.UTF8.GetBytes(senhaDigitada);
+            if (bytes.Length != AdminToken.Length)
+                return false;
+
+            int diff = 0;
+            for (int i = 0; i < bytes.Length; i++)
+                diff |= (bytes[i] ^ AdminMask[i]) ^ AdminToken[i];
+
+            return diff == 0;
+        }
 
         // Plugins mantidos quando "Desabilitar so ModPack" deixa o BepInEx limpo
         public static readonly string[] PluginsMantidosNaBase =

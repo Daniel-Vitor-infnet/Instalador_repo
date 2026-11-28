@@ -12,13 +12,13 @@
     "C:\\Users\\noobsupremo\\.nuget\\packages\\": {}
   },
   "project": {
-    "version": "2.0.0",
+    "version": "3.0.2",
     "restore": {
-      "projectUniqueName": "D:\\Drive\\Backup_PC\\Games\\REPO\\repo_mods_git\\Instalador\\RepoModManager.csproj",
+      "projectUniqueName": "D:\\Drive\\Backup_PC\\Games\\REPO\\Instalador\\RepoModManager.csproj",
       "projectName": "RepoModManager",
-      "projectPath": "D:\\Drive\\Backup_PC\\Games\\REPO\\repo_mods_git\\Instalador\\RepoModManager.csproj",
+      "projectPath": "D:\\Drive\\Backup_PC\\Games\\REPO\\Instalador\\RepoModManager.csproj",
       "packagesPath": "C:\\Users\\noobsupremo\\.nuget\\packages\\",
-      "outputPath": "D:\\Drive\\Backup_PC\\Games\\REPO\\repo_mods_git\\Instalador\\obj\\",
+      "outputPath": "D:\\Drive\\Backup_PC\\Games\\REPO\\Instalador\\obj\\",
       "projectStyle": "PackageReference",
       "configFilePaths": [
         "C:\\Users\\noobsupremo\\AppData\\Roaming\\NuGet\\NuGet.Config",
