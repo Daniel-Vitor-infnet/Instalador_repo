@@ -11,21 +11,26 @@ namespace RepoModManager
 {
     public class MainForm : Form
     {
-        private const int AlturaJanelaNormal = 660;
-        private const int AlturaJanelaAdmin = 796;
+        private const int IntervaloVerificacaoMs = 5 * 60 * 1000; // 5 minutos
+        private const int IntervaloMonitorJogoMs = 2000;          // 2 segundos
 
         private static readonly Color CorBotaoDesabilitado = Color.FromArgb(168, 173, 182);
         private static readonly Color CorBotaoInstaladorNormal = Color.FromArgb(58, 74, 100);
         private static readonly Color CorBotaoInstaladorDesatualizado = Color.FromArgb(204, 48, 38);
         private static readonly Color CorBotaoAdminFechado = Color.FromArgb(44, 50, 62);
         private static readonly Color CorBotaoAdminAberto = Color.FromArgb(178, 112, 24);
+        private static readonly Color CorBotaoFecharJogo = Color.FromArgb(172, 46, 46);
 
         // Controles da interface principal
+        private Panel painelStatus;
         private Label lblCaminhoJogo;
         private Label lblStatusMod;
         private Label lblStatusVersao;
         private Label lblStatusBackup;
+        private Label lblStatusServidor;
+        private Label lblAvisoMods;
         private Label lblVersaoCentro;
+        private Label lblLogTitulo;
         private Button btnAdmin;
         private Button btnAtualizarInstalador;
         private Button btnAlterarPasta;
@@ -34,15 +39,23 @@ namespace RepoModManager
         private Button btnDesabilitarNoob;
         private Button btnDesabilitarTodos;
         private Button btnAbrirJogo;
+        private Button btnFecharJogo;
         private ProgressBar barraProgresso;
         private RichTextBox txtLog;
 
         // Controles exclusivos do painel ADM
         private Panel painelAdmin;
-        private CheckBox chkIgnorarTravaExe;
-        private Button btnAdminSyncHost;
+        private CheckBox chkIgnorarUpdateLauncher;
+        private CheckBox chkIgnorarUpdateMods;
+        private Button btnAdminServidorPublico;
+        private Button btnAdminServidorPrivado;
         private Button btnAdminCarimbarSync;
         private Button btnAdminWhitelist;
+        private Button btnAdminListaPrivado;
+
+        // Timers
+        private Timer _timerVerificacaoPeriodica;
+        private Timer _timerMonitorJogo;
 
         // Estado atual
         private readonly string[] _argsInicio;
@@ -53,20 +66,48 @@ namespace RepoModManager
         private string _shaExeLocal;
         private bool _instaladorDesatualizado;
         private bool _modoAdmin;
-        private bool _ignorarTravaExe;
+        private bool _ignorarUpdateLauncher;
+        private bool _ignorarUpdateMods;
         private bool _ocupado;
+        private bool _verificandoPeriodicamente;
+        private bool _jogoAberto;
 
         public MainForm(string[] args)
         {
             _argsInicio = args ?? new string[0];
             MontarInterface();
+            ConfigurarTimers();
             Shown += async (s, e) => await InicializarAsync();
+        }
+
+        private void ConfigurarTimers()
+        {
+            _timerVerificacaoPeriodica = new Timer { Interval = IntervaloVerificacaoMs };
+            _timerVerificacaoPeriodica.Tick += async (s, e) => await VerificacaoPeriodicaAsync();
+
+            _timerMonitorJogo = new Timer { Interval = IntervaloMonitorJogoMs };
+            _timerMonitorJogo.Tick += (s, e) => AtualizarEstadoJogoAberto();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_timerVerificacaoPeriodica != null)
+            {
+                _timerVerificacaoPeriodica.Stop();
+                _timerVerificacaoPeriodica.Dispose();
+            }
+            if (_timerMonitorJogo != null)
+            {
+                _timerMonitorJogo.Stop();
+                _timerMonitorJogo.Dispose();
+            }
+            base.OnFormClosed(e);
         }
 
         private void MontarInterface()
         {
             Text = "Gerenciador de Mods - R.E.P.O. (NoobSupremo)";
-            ClientSize = new Size(584, AlturaJanelaNormal);
+            ClientSize = new Size(584, 660);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
@@ -97,11 +138,11 @@ namespace RepoModManager
                 Location = new Point(16, 10)
             };
 
-            // Botao discreto de ADM no canto superior direito do cabecalho
+            // Botao discreto de ADM / Sair ADM no canto superior direito
             btnAdmin = CriarBotaoAcao(
                 "ADM",
-                new Point(518, 9),
-                new Size(50, 22),
+                new Point(494, 9),
+                new Size(74, 22),
                 CorBotaoAdminFechado,
                 new Font("Segoe UI", 7.5F, FontStyle.Bold)
             );
@@ -132,10 +173,10 @@ namespace RepoModManager
             painelTopo.Controls.Add(btnAlterarPasta);
 
             // Cartao de Status dos Mods
-            var painelStatus = new Panel
+            painelStatus = new Panel
             {
-                Location = new Point(16, 88),
-                Size = new Size(552, 88),
+                Location = new Point(16, 86),
+                Size = new Size(552, 86),
                 BackColor = Color.White,
                 BorderStyle = BorderStyle.FixedSingle
             };
@@ -145,7 +186,7 @@ namespace RepoModManager
                 Text = "Estado Atual: Verificando...",
                 Font = new Font("Segoe UI", 10F, FontStyle.Bold),
                 AutoSize = true,
-                Location = new Point(12, 9)
+                Location = new Point(12, 8)
             };
 
             lblStatusVersao = new Label
@@ -154,7 +195,7 @@ namespace RepoModManager
                 Font = new Font("Segoe UI", 9F),
                 ForeColor = Color.FromArgb(70, 75, 85),
                 AutoSize = true,
-                Location = new Point(12, 35)
+                Location = new Point(12, 34)
             };
 
             lblStatusBackup = new Label
@@ -163,19 +204,44 @@ namespace RepoModManager
                 Font = new Font("Segoe UI", 8.5F),
                 ForeColor = Color.FromArgb(100, 105, 115),
                 AutoSize = true,
-                Location = new Point(12, 60)
+                Location = new Point(12, 58)
+            };
+
+            // Linha de status Publico / Privado (exibida apenas no Modo ADM)
+            lblStatusServidor = new Label
+            {
+                Text = "Servidor (ADM): Verificando...",
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                ForeColor = Color.FromArgb(20, 125, 118),
+                AutoSize = true,
+                Location = new Point(12, 81),
+                Visible = false
             };
 
             painelStatus.Controls.Add(lblStatusMod);
             painelStatus.Controls.Add(lblStatusVersao);
             painelStatus.Controls.Add(lblStatusBackup);
+            painelStatus.Controls.Add(lblStatusServidor);
 
-            // Versao centralizada bem no meio da janela
+            // Faixa vermelha central de aviso quando mods estao desatualizados (nao bloqueia nada)
+            lblAvisoMods = new Label
+            {
+                Text = "MODS DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para atualizar.",
+                Location = new Point(16, 178),
+                Size = new Size(552, 26),
+                TextAlign = ContentAlignment.MiddleCenter,
+                BackColor = Color.FromArgb(204, 48, 38),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                Visible = false
+            };
+
+            // Versao centralizada
             lblVersaoCentro = new Label
             {
                 Text = "— Versão v" + AppConfig.VersaoApp + " —",
-                Location = new Point(16, 184),
-                Size = new Size(552, 22),
+                Location = new Point(16, 182),
+                Size = new Size(552, 20),
                 TextAlign = ContentAlignment.MiddleCenter,
                 Font = new Font("Segoe UI", 9.5F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(65, 75, 92)
@@ -185,7 +251,7 @@ namespace RepoModManager
             int larguraBtnInst = 290;
             btnAtualizarInstalador = CriarBotaoAcao(
                 "Atualizar Instalador",
-                new Point((ClientSize.Width - larguraBtnInst) / 2, 212),
+                new Point((ClientSize.Width - larguraBtnInst) / 2, 208),
                 new Size(larguraBtnInst, 34),
                 CorBotaoInstaladorNormal,
                 new Font("Segoe UI", 9F, FontStyle.Bold)
@@ -195,7 +261,7 @@ namespace RepoModManager
             // Linha 1 de Botoes
             btnHabilitar = CriarBotaoAcao(
                 "Habilitar ModPack\nAtiva/Atualiza os mods",
-                new Point(16, 258),
+                new Point(16, 252),
                 new Size(270, 52),
                 Color.FromArgb(34, 139, 76)
             );
@@ -203,7 +269,7 @@ namespace RepoModManager
 
             btnAtualizar = CriarBotaoAcao(
                 "Baixar / Atualizar (mods)\nVerifica mudancas",
-                new Point(298, 258),
+                new Point(298, 252),
                 new Size(270, 52),
                 Color.FromArgb(37, 110, 196)
             );
@@ -212,7 +278,7 @@ namespace RepoModManager
             // Linha 2 de Botoes
             btnDesabilitarNoob = CriarBotaoAcao(
                 "Desabilitar so ModPack\nDeixa seus mods pessoais ativos",
-                new Point(16, 320),
+                new Point(16, 314),
                 new Size(270, 52),
                 Color.FromArgb(204, 122, 25)
             );
@@ -220,7 +286,7 @@ namespace RepoModManager
 
             btnDesabilitarTodos = CriarBotaoAcao(
                 "Desabilitar TODOS os Mods\nTira tudo (jogo 100% original)",
-                new Point(298, 320),
+                new Point(298, 314),
                 new Size(270, 52),
                 Color.FromArgb(196, 68, 58)
             );
@@ -229,7 +295,7 @@ namespace RepoModManager
             // Barra de progresso
             barraProgresso = new ProgressBar
             {
-                Location = new Point(16, 384),
+                Location = new Point(16, 378),
                 Size = new Size(552, 18),
                 Minimum = 0,
                 Maximum = 100,
@@ -237,20 +303,20 @@ namespace RepoModManager
             };
 
             // Titulo do Log
-            var lblLogTitulo = new Label
+            lblLogTitulo = new Label
             {
                 Text = "Registro de acoes:",
                 Font = new Font("Segoe UI", 9F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(60, 65, 75),
                 AutoSize = true,
-                Location = new Point(16, 410)
+                Location = new Point(16, 404)
             };
 
             // Caixa de Log
             txtLog = new RichTextBox
             {
-                Location = new Point(16, 432),
-                Size = new Size(552, 168),
+                Location = new Point(16, 424),
+                Size = new Size(552, 158),
                 ReadOnly = true,
                 BorderStyle = BorderStyle.FixedSingle,
                 BackColor = Color.FromArgb(24, 27, 32),
@@ -259,21 +325,30 @@ namespace RepoModManager
                 DetectUrls = false
             };
 
-            // Botao Abrir Jogo
+            // Botoes Abrir / Fechar Jogo
             btnAbrirJogo = CriarBotaoAcao(
                 "Abrir R.E.P.O. pela Steam",
-                new Point(16, 610),
-                new Size(552, 34),
+                new Point(16, 592),
+                new Size(364, 34),
                 Color.FromArgb(46, 52, 64),
                 new Font("Segoe UI", 9.5F, FontStyle.Bold)
             );
-            btnAbrirJogo.Click += (s, e) => AbrirJogoSteam();
+            btnAbrirJogo.Click += async (s, e) => await AbrirJogoSteamAsync();
+
+            btnFecharJogo = CriarBotaoAcao(
+                "Fechar R.E.P.O.",
+                new Point(390, 592),
+                new Size(178, 34),
+                CorBotaoFecharJogo,
+                new Font("Segoe UI", 9F, FontStyle.Bold)
+            );
+            btnFecharJogo.Click += (s, e) => FecharJogo();
 
             // Painel Exclusivo ADM (oculto por padrao)
             painelAdmin = new Panel
             {
-                Location = new Point(16, 654),
-                Size = new Size(552, 128),
+                Location = new Point(16, 636),
+                Size = new Size(552, 172),
                 BackColor = Color.FromArgb(34, 38, 48),
                 BorderStyle = BorderStyle.FixedSingle,
                 Visible = false
@@ -285,65 +360,109 @@ namespace RepoModManager
                 ForeColor = Color.FromArgb(255, 206, 94),
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
                 AutoSize = true,
-                Location = new Point(12, 10)
+                Location = new Point(12, 8)
             };
 
-            chkIgnorarTravaExe = new CheckBox
+            // Ambas as caixinhas iniciam DESMARCADAS por padrao
+            chkIgnorarUpdateLauncher = new CheckBox
             {
-                Text = "Ignorar trava de .exe desatualizado (so aviso)",
+                Text = "Ignorar update launcher",
                 ForeColor = Color.FromArgb(220, 226, 236),
                 Font = new Font("Segoe UI", 8.5F),
                 AutoSize = true,
-                Location = new Point(12, 32),
-                Checked = true
+                Location = new Point(12, 30),
+                Checked = false
             };
-            chkIgnorarTravaExe.CheckedChanged += (s, e) =>
+            chkIgnorarUpdateLauncher.CheckedChanged += (s, e) =>
             {
-                _ignorarTravaExe = chkIgnorarTravaExe.Checked;
+                _ignorarUpdateLauncher = chkIgnorarUpdateLauncher.Checked;
                 if (_modoAdmin)
                 {
-                    Log("ADM", _ignorarTravaExe
-                        ? "Trava de .exe desatualizado ignorada no Modo ADM (avisos mantidos)."
-                        : "Trava de .exe desatualizado reativada.", Color.Gold);
+                    Log("ADM", _ignorarUpdateLauncher
+                        ? "Trava de update do launcher ignorada (somente aviso)."
+                        : "Trava de update do launcher reativada.", Color.Gold);
                     DefinirControlesAtivos(!_ocupado);
                 }
             };
 
-            btnAdminSyncHost = CriarBotaoAcao(
-                "Sincronizar Host\nMantem mods/cfgs extras",
-                new Point(10, 62),
-                new Size(172, 54),
+            chkIgnorarUpdateMods = new CheckBox
+            {
+                Text = "Ignorar update mods",
+                ForeColor = Color.FromArgb(220, 226, 236),
+                Font = new Font("Segoe UI", 8.5F),
+                AutoSize = true,
+                Location = new Point(230, 30),
+                Checked = false
+            };
+            chkIgnorarUpdateMods.CheckedChanged += (s, e) =>
+            {
+                _ignorarUpdateMods = chkIgnorarUpdateMods.Checked;
+                if (_modoAdmin)
+                {
+                    Log("ADM", _ignorarUpdateMods
+                        ? "Aviso de update de mods ocultado no Modo ADM."
+                        : "Aviso de update de mods reativado.", Color.Gold);
+                    AtualizarPainelStatus();
+                }
+            };
+
+            btnAdminServidorPublico = CriarBotaoAcao(
+                "Servidor Publico\nMove itens de Privado.txt p/ Check Public",
+                new Point(10, 56),
+                new Size(262, 48),
                 Color.FromArgb(20, 125, 118),
                 new Font("Segoe UI", 8.5F, FontStyle.Bold)
             );
-            btnAdminSyncHost.Click += async (s, e) => await ExecutarComTravaAsync(SincronizarHostAdminAsync);
+            btnAdminServidorPublico.Click += async (s, e) => await ExecutarComTravaAsync(AtivarServidorPublicoAdminAsync);
+
+            btnAdminServidorPrivado = CriarBotaoAcao(
+                "Servidor Privado\nDevolve itens de Check Public p/ plugins",
+                new Point(280, 56),
+                new Size(262, 48),
+                Color.FromArgb(42, 102, 178),
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnAdminServidorPrivado.Click += async (s, e) => await ExecutarComTravaAsync(AtivarServidorPrivadoAdminAsync);
 
             btnAdminCarimbarSync = CriarBotaoAcao(
-                "So carimbar net_sync.dat\nAssina sem baixar nada",
-                new Point(190, 62),
-                new Size(172, 54),
+                "Carimbar net_sync.dat\nAssina sem baixar nada",
+                new Point(10, 112),
+                new Size(172, 48),
                 Color.FromArgb(108, 72, 168),
                 new Font("Segoe UI", 8.5F, FontStyle.Bold)
             );
             btnAdminCarimbarSync.Click += async (s, e) => await ExecutarComTravaAsync(CarimbarNetSyncAdminAsync);
 
             btnAdminWhitelist = CriarBotaoAcao(
-                "Abrir host_allow.cfg\nWhitelist secreta do Host",
-                new Point(370, 62),
-                new Size(172, 54),
+                "Abrir host_allow.cfg\nWhitelist de mods extras",
+                new Point(190, 112),
+                new Size(172, 48),
                 Color.FromArgb(84, 96, 114),
                 new Font("Segoe UI", 8.5F, FontStyle.Bold)
             );
             btnAdminWhitelist.Click += (s, e) => AbrirEditarWhitelistHost();
 
+            btnAdminListaPrivado = CriarBotaoAcao(
+                "Abrir Privado.txt\nLista do Servidor Publico",
+                new Point(370, 112),
+                new Size(172, 48),
+                Color.FromArgb(98, 86, 68),
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnAdminListaPrivado.Click += (s, e) => AbrirEditarListaPrivado();
+
             painelAdmin.Controls.Add(lblAdminTitulo);
-            painelAdmin.Controls.Add(chkIgnorarTravaExe);
-            painelAdmin.Controls.Add(btnAdminSyncHost);
+            painelAdmin.Controls.Add(chkIgnorarUpdateLauncher);
+            painelAdmin.Controls.Add(chkIgnorarUpdateMods);
+            painelAdmin.Controls.Add(btnAdminServidorPublico);
+            painelAdmin.Controls.Add(btnAdminServidorPrivado);
             painelAdmin.Controls.Add(btnAdminCarimbarSync);
             painelAdmin.Controls.Add(btnAdminWhitelist);
+            painelAdmin.Controls.Add(btnAdminListaPrivado);
 
             Controls.Add(painelTopo);
             Controls.Add(painelStatus);
+            Controls.Add(lblAvisoMods);
             Controls.Add(lblVersaoCentro);
             Controls.Add(btnAtualizarInstalador);
             Controls.Add(btnHabilitar);
@@ -354,7 +473,65 @@ namespace RepoModManager
             Controls.Add(lblLogTitulo);
             Controls.Add(txtLog);
             Controls.Add(btnAbrirJogo);
+            Controls.Add(btnFecharJogo);
             Controls.Add(painelAdmin);
+
+            AtualizarLayoutJanela();
+        }
+
+        private void AtualizarLayoutJanela()
+        {
+            if (IsDisposed || Disposing) return;
+
+            lblStatusServidor.Visible = _modoAdmin;
+            painelStatus.Height = _modoAdmin ? 106 : 84;
+
+            int y = painelStatus.Bottom + 6;
+
+            bool mostrarAvisoMods = ModsEstaoDesatualizados() && !(_modoAdmin && _ignorarUpdateMods);
+            lblAvisoMods.Visible = mostrarAvisoMods;
+            if (mostrarAvisoMods)
+            {
+                lblAvisoMods.Top = y;
+                y = lblAvisoMods.Bottom + 6;
+            }
+
+            lblVersaoCentro.Top = y;
+            y = lblVersaoCentro.Bottom + 6;
+
+            btnAtualizarInstalador.Top = y;
+            y = btnAtualizarInstalador.Bottom + 10;
+
+            btnHabilitar.Top = y;
+            btnAtualizar.Top = y;
+            y += btnHabilitar.Height + 10;
+
+            btnDesabilitarNoob.Top = y;
+            btnDesabilitarTodos.Top = y;
+            y += btnDesabilitarNoob.Height + 12;
+
+            barraProgresso.Top = y;
+            y += barraProgresso.Height + 8;
+
+            lblLogTitulo.Top = y;
+            y += 20;
+
+            txtLog.Top = y;
+            y += txtLog.Height + 10;
+
+            btnAbrirJogo.Top = y;
+            btnFecharJogo.Top = y;
+            y += btnAbrirJogo.Height + 10;
+
+            painelAdmin.Visible = _modoAdmin;
+            if (_modoAdmin)
+            {
+                painelAdmin.Top = y;
+                y = painelAdmin.Bottom + 12;
+            }
+
+            if (ClientSize.Height != y)
+                ClientSize = new Size(584, y);
         }
 
         private Button CriarBotaoAcao(string texto, Point local, Size tamanho, Color corFundo, Font fonte = null)
@@ -377,22 +554,55 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // MODO ADMINISTRADOR (AUTENTICACAO + ACOES EXCLUSIVAS DO HOST)
+        // MODO ADMINISTRADOR (LOGIN PERSISTENTE, LOGOUT E ACOES HOST)
         // ============================================================
+        private void AplicarVisualModoAdmin(bool ativo)
+        {
+            _modoAdmin = ativo;
+
+            if (ativo)
+            {
+                btnAdmin.Text = "Sair ADM";
+                btnAdmin.Tag = CorBotaoAdminAberto;
+                btnAdmin.BackColor = CorBotaoAdminAberto;
+                btnAtualizar.Text = "Baixar / Atualizar (ADM)\nPreserva configs e mods extras";
+            }
+            else
+            {
+                _ignorarUpdateLauncher = false;
+                _ignorarUpdateMods = false;
+                chkIgnorarUpdateLauncher.Checked = false;
+                chkIgnorarUpdateMods.Checked = false;
+
+                btnAdmin.Text = "ADM";
+                btnAdmin.Tag = CorBotaoAdminFechado;
+                btnAdmin.BackColor = CorBotaoAdminFechado;
+                btnAtualizar.Text = "Baixar / Atualizar (mods)\nVerifica mudancas";
+            }
+
+            AtualizarPainelStatus();
+            AtualizarLayoutJanela();
+            DefinirControlesAtivos(!_ocupado);
+        }
+
         private void AlternarModoAdmin()
         {
             if (_ocupado) return;
 
             if (_modoAdmin)
             {
-                _modoAdmin = false;
-                _ignorarTravaExe = false;
-                painelAdmin.Visible = false;
-                ClientSize = new Size(584, AlturaJanelaNormal);
-                btnAdmin.Tag = CorBotaoAdminFechado;
-                btnAdmin.BackColor = CorBotaoAdminFechado;
-                Log("ADM", "Modo Administrador bloqueado.", Color.Silver);
-                DefinirControlesAtivos(true);
+                var resp = MessageBox.Show(
+                    "Deseja deslogar do Modo Administrador?",
+                    "Sair do Modo ADM",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (resp != DialogResult.Yes)
+                    return;
+
+                AppConfig.RemoverSessaoAdmin();
+                AplicarVisualModoAdmin(false);
+                Log("ADM", "Sessao de Administrador encerrada (deslogado).", Color.Silver);
                 return;
             }
 
@@ -406,18 +616,9 @@ namespace RepoModManager
                 return;
             }
 
-            _modoAdmin = true;
-            _ignorarTravaExe = chkIgnorarTravaExe.Checked;
-            painelAdmin.Visible = true;
-            ClientSize = new Size(584, AlturaJanelaAdmin);
-            btnAdmin.Tag = CorBotaoAdminAberto;
-            btnAdmin.BackColor = CorBotaoAdminAberto;
-
-            Log("ADM", "Modo Administrador DESBLOQUEADO (ferramentas do Host liberadas).", Color.Gold);
-            if (_instaladorDesatualizado && _ignorarTravaExe)
-                Log("AVISO", "Executavel desatualizado em relacao ao GitHub — trava ignorada em Modo ADM.", Color.Gold);
-
-            DefinirControlesAtivos(true);
+            AppConfig.SalvarSessaoAdmin();
+            AplicarVisualModoAdmin(true);
+            Log("ADM", "Modo Administrador DESBLOQUEADO e salvo neste PC.", Color.Gold);
         }
 
         private string SolicitarSenhaAdmin()
@@ -475,12 +676,15 @@ namespace RepoModManager
             }
         }
 
-        private async Task SincronizarHostAdminAsync()
+        // Atualizacao exclusiva do Modo ADM (chamada por Baixar/Atualizar ou Habilitar quando logado)
+        private async Task AtualizarModoAdminAsync()
         {
             if (!_modoAdmin) return;
             if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: true)) return;
 
-            Log("ADM", "--- SINCRONIZAR HOST (MANTENDO MODS E CONFIGS EXTRAS) ---", Color.Gold);
+            Log("ADM", "--- ATUALIZAR MODPACK (MODO ADMIN - PRIORIDADE DE CONFIGS) ---", Color.Gold);
+
+            await Task.Run(() => SyncConfigService.GarantirEstruturaAdmin(_pastaJogo, (tag, msg) => LogSeguro(tag, msg, Color.Gold)));
             await SincronizarEstadoGitHubAsync();
 
             if (BloquearSeInstaladorDesatualizado()) return;
@@ -493,16 +697,25 @@ namespace RepoModManager
                 return;
             }
 
+            // Se o modpack estiver guardado na gaveta OFF, traz de volta antes de atualizar
+            if (!GameStorageService.RaizTemNossoModpackIntegro(_pastaJogo) &&
+                GameStorageService.GavetaTemNossoModpack(Path.Combine(_pastaJogo, AppConfig.PastaNossoOff)))
+            {
+                await Task.Run(() => GameStorageService.TrazerNossoModpackDaGavetaParaRaiz(_pastaJogo, msg => LogSeguro("INFO", msg, Color.Gold)));
+                await Task.Run(() => SyncConfigService.GarantirEstruturaAdmin(_pastaJogo, (tag, msg) => LogSeguro(tag, msg, Color.Gold)));
+            }
+
             var git = _ultimoCommitRemoto;
             var arquivosRemotos = _ultimaArvoreRemota.ArquivosMod;
             var manifestoLocal = SyncConfigService.LerManifestoLocal(_pastaJogo);
 
             var paraBaixar = new List<string>();
             var paraRemover = new List<string>();
+            int configsExistentesIntactas = 0;
             int inalterados = 0;
 
             DefinirProgresso(0, ProgressBarStyle.Marquee);
-            Log("INFO", "Comparando pasta atual do Host com o GitHub (extras locais serao preservados)...", Color.LightSkyBlue);
+            Log("INFO", "Verificando diferencas (configs existentes e mods extras serao 100% preservados)...", Color.LightSkyBlue);
 
             await Task.Run(() =>
             {
@@ -510,7 +723,25 @@ namespace RepoModManager
                 {
                     string rel = par.Key;
                     string shaRemoto = par.Value;
-                    string caminhoDisco = SyncConfigService.CombinarCaminhoRelativo(_pastaJogo, rel);
+
+                    // Regra Admin para BepInEx\config:
+                    // Se ja existe no PC do admin, NUNCA altera nem sobrescreve. Se for nova, adiciona.
+                    if (SyncConfigService.EhItemPastaConfig(rel))
+                    {
+                        string caminhoCfg = SyncConfigService.CombinarCaminhoRelativo(_pastaJogo, rel);
+                        if (File.Exists(caminhoCfg))
+                        {
+                            configsExistentesIntactas++;
+                            continue;
+                        }
+
+                        paraBaixar.Add(rel);
+                        continue;
+                    }
+
+                    // Para plugins, assets, patchers e arquivos raiz:
+                    // Se o plugin estiver temporariamente em Check Public\Privado, compara/atualiza la mesmo
+                    string caminhoDisco = SyncConfigService.ResolverCaminhoAdminNoDisco(_pastaJogo, rel, out _);
 
                     if (!File.Exists(caminhoDisco))
                     {
@@ -518,22 +749,10 @@ namespace RepoModManager
                         continue;
                     }
 
-                    // Se o manifesto anterior ja tem esse mesmo SHA oficial, nao sobrescreve
-                    // (preserva ajustes locais em .cfg oficiais que nao mudaram no GitHub)
-                    if (manifestoLocal.TryGetValue(rel, out string shaLocal) &&
-                        string.Equals(shaLocal, shaRemoto, StringComparison.OrdinalIgnoreCase))
-                    {
-                        inalterados++;
-                        SyncConfigService.GarantirConfigBaseSeAusenteEIgual(_pastaJogo, rel, shaRemoto);
-                        continue;
-                    }
-
-                    // Primeira execucao no Host ou arquivo mudou: compara SHA-1 real do disco com o GitHub
                     string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
                     if (string.Equals(shaDisco, shaRemoto, StringComparison.OrdinalIgnoreCase))
                     {
                         inalterados++;
-                        SyncConfigService.RegistrarConfigBaseSeIgualAoRemoto(_pastaJogo, rel, caminhoDisco);
                     }
                     else
                     {
@@ -541,24 +760,17 @@ namespace RepoModManager
                     }
                 }
 
-                // Remove apenas arquivos que faziam parte do modpack oficial anterior e sairam do GitHub
+                // Remove apenas itens NAO-config que faziam parte do update anterior e sairam do GitHub
                 foreach (var par in manifestoLocal)
                 {
-                    if (!arquivosRemotos.ContainsKey(par.Key))
+                    if (!arquivosRemotos.ContainsKey(par.Key) && !SyncConfigService.EhItemPastaConfig(par.Key))
                         paraRemover.Add(par.Key);
                 }
             });
 
-            Log("INFO", $"Resultado Host: {paraBaixar.Count} arquivo(s) para baixar/atualizar, {paraRemover.Count} oficial(is) removido(s), {inalterados} ja identico(s).", Color.LightSkyBlue);
+            Log("INFO", $"Resultado ADM: {paraBaixar.Count} para baixar/atualizar, {paraRemover.Count} removido(s), {inalterados} inalterado(s), {configsExistentesIntactas} config(s) local(is) protegida(s).", Color.LightSkyBlue);
 
-            if (paraBaixar.Count > 0 || paraRemover.Count > 0)
-            {
-                string pastaBackupCfg = await Task.Run(() => SyncConfigService.CriarBackupConfigsLocais(_pastaJogo, permitirFallbackGavetaOff: false));
-                if (!string.IsNullOrEmpty(pastaBackupCfg))
-                    Log("BACKUP", "Backup das configs salvo em: " + Path.GetFileName(pastaBackupCfg), Color.Silver);
-            }
-
-            int configsPreservadas = 0;
+            int configsNovas = 0;
 
             if (paraBaixar.Count > 0 && paraBaixar.Count <= AppConfig.LimiteArquivosDownloadIndividual)
             {
@@ -567,19 +779,13 @@ namespace RepoModManager
                 {
                     string rel = paraBaixar[i];
                     byte[] bytes = await GitHubService.BaixarArquivoRawAsync(git.CommitSha, rel);
-                    bool preservou = await Task.Run(() => SyncConfigService.AplicarArquivoBaixadoComMerge(_pastaJogo, rel, bytes));
+                    bool novaCfg = false;
+                    await Task.Run(() => SyncConfigService.AplicarArquivoNoModoAdmin(_pastaJogo, rel, bytes, out novaCfg));
 
-                    if (SyncConfigService.EhArquivoConfigBepInEx(rel))
+                    if (novaCfg)
                     {
-                        if (preservou)
-                        {
-                            configsPreservadas++;
-                            Log("CFG", "Config mesclada (mantidos seus ajustes onde nao houve conflito): " + Path.GetFileName(rel), Color.Cyan);
-                        }
-                        else
-                        {
-                            Log("CFG", "Config atualizada: " + Path.GetFileName(rel), Color.Silver);
-                        }
+                        configsNovas++;
+                        Log("CFG", "Config nova adicionada: " + Path.GetFileName(rel), Color.Cyan);
                     }
 
                     int pct = (int)Math.Round(((i + 1) * 100.0) / paraBaixar.Count);
@@ -589,12 +795,12 @@ namespace RepoModManager
             else if (paraBaixar.Count > AppConfig.LimiteArquivosDownloadIndividual)
             {
                 string urlZip = GitHubService.ObterUrlZipCommit(git.CommitSha);
-                string zipTemp = Path.Combine(Path.GetTempPath(), "repo_host_sync_" + Guid.NewGuid().ToString("N") + ".zip");
+                string zipTemp = Path.Combine(Path.GetTempPath(), "repo_adm_sync_" + Guid.NewGuid().ToString("N") + ".zip");
 
                 try
                 {
                     DefinirProgresso(0, ProgressBarStyle.Continuous);
-                    Log("INFO", "Baixando pacote compactado para aplicar somente as diferencas no Host...", Color.LightSkyBlue);
+                    Log("INFO", "Baixando pacote compactado para aplicar diferencas no Modo ADM...", Color.LightSkyBlue);
                     await GitHubService.BaixarArquivoAsync(urlZip, zipTemp, (pct, ind) =>
                         DefinirProgresso(pct, ind ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous));
 
@@ -617,11 +823,11 @@ namespace RepoModManager
                                 using (var stream = entry.Open())
                                 {
                                     stream.CopyTo(ms);
-                                    bool preservou = SyncConfigService.AplicarArquivoBaixadoComMerge(_pastaJogo, rel, ms.ToArray());
-                                    if (SyncConfigService.EhArquivoConfigBepInEx(rel) && preservou)
+                                    SyncConfigService.AplicarArquivoNoModoAdmin(_pastaJogo, rel, ms.ToArray(), out bool novaCfg);
+                                    if (novaCfg)
                                     {
-                                        configsPreservadas++;
-                                        LogSeguro("CFG", "Config mesclada (mantidos seus ajustes): " + Path.GetFileName(rel), Color.Cyan);
+                                        configsNovas++;
+                                        LogSeguro("CFG", "Config nova adicionada: " + Path.GetFileName(rel), Color.Cyan);
                                     }
                                 }
                             }
@@ -641,10 +847,11 @@ namespace RepoModManager
             await Task.Run(() =>
             {
                 foreach (string relRemovido in paraRemover)
-                    SyncConfigService.RemoverArquivoObsoleto(_pastaJogo, relRemovido, (tag, msg) => LogSeguro(tag, msg, Color.Silver));
+                    SyncConfigService.RemoverArquivoObsoletoAdmin(_pastaJogo, relRemovido, (tag, msg) => LogSeguro(tag, msg, Color.Silver));
 
                 GameStorageService.LimparPastasVazias(Path.Combine(_pastaJogo, AppConfig.PastaBepInEx, "plugins"));
-                GameStorageService.LimparPastasVazias(Path.Combine(_pastaJogo, AppConfig.PastaBepInEx, "config"));
+                GameStorageService.LimparPastasVazias(SyncConfigService.CaminhoPastaCheckPublicPrivado(_pastaJogo));
+                SyncConfigService.GarantirEstruturaAdmin(_pastaJogo);
                 SyncConfigService.SalvarManifestoLocal(_pastaJogo, arquivosRemotos);
                 SyncConfigService.SalvarMarcadorELog(_pastaJogo, git);
                 resumo = SyncConfigService.GerarArquivoSyncAssinado(
@@ -655,11 +862,59 @@ namespace RepoModManager
             });
 
             DefinirProgresso(100, ProgressBarStyle.Continuous);
-            Log("OK", "Host sincronizado com sucesso! Mods e configs extras locais foram mantidos.", Color.LightGreen);
-            if (configsPreservadas > 0)
-                Log("INFO", $"{configsPreservadas} config(s) oficial(is) mantiveram seus ajustes pessoais.", Color.LightGreen);
+            Log("OK", "Atualizacao ADM concluida! Pasta config existente e mods extras mantidos intactos.", Color.LightGreen);
+            if (configsNovas > 0)
+                Log("INFO", $"{configsNovas} config(s) nova(s) adicionada(s).", Color.LightGreen);
             if (resumo != null && resumo.Gerado)
-                Log("OK", $"net_sync.dat assinado | Hash={resumo.PackHash} | Ts={resumo.PackTimestampUtc} | DLLs oficiais={resumo.QuantidadeDlls}", Color.LightGreen);
+                Log("OK", $"net_sync.dat assinado | Hash={resumo.PackHash} | DLLs oficiais={resumo.QuantidadeDlls}", Color.LightGreen);
+
+            AtualizarPainelStatus();
+        }
+
+        private async Task AtivarServidorPublicoAdminAsync()
+        {
+            if (!_modoAdmin) return;
+            if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: true)) return;
+
+            Log("ADM", "--- ATIVAR SERVIDOR PUBLICO ---", Color.Gold);
+
+            ResultadoAlternanciaServidor res = await Task.Run(() =>
+                SyncConfigService.AplicarServidorPublico(_pastaJogo, (tag, msg) => LogSeguro(tag, msg, Color.Cyan)));
+
+            if (res.TotalEntradasLista == 0)
+            {
+                Log("AVISO", "Privado.txt esta vazio. Clique em 'Abrir Privado.txt' para listar as DLLs/pastas privadas.", Color.Gold);
+            }
+            else if (res.ArquivosMovidos == 0 && res.PastasMovidas == 0)
+            {
+                Log("INFO", "Nenhum item da lista foi encontrado em BepInEx\\plugins (o servidor ja pode estar em modo Publico).", Color.Silver);
+            }
+            else
+            {
+                Log("OK", $"Servidor PUBLICO ativado! {res.ArquivosMovidos} arquivo(s) movido(s) ({res.PastasMovidas} pasta(s), {res.ItensIgnorados} ausente(s) ignorado(s)).", Color.LightGreen);
+            }
+
+            AtualizarPainelStatus();
+        }
+
+        private async Task AtivarServidorPrivadoAdminAsync()
+        {
+            if (!_modoAdmin) return;
+            if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: true)) return;
+
+            Log("ADM", "--- ATIVAR SERVIDOR PRIVADO ---", Color.Gold);
+
+            ResultadoAlternanciaServidor res = await Task.Run(() =>
+                SyncConfigService.AplicarServidorPrivado(_pastaJogo, (tag, msg) => LogSeguro(tag, msg, Color.LightSkyBlue)));
+
+            if (res.ArquivosMovidos == 0)
+            {
+                Log("INFO", "A pasta Check Public\\Privado ja esta vazia. Servidor ja esta em modo PRIVADO.", Color.Silver);
+            }
+            else
+            {
+                Log("OK", $"Servidor PRIVADO ativado! {res.ArquivosMovidos} arquivo(s) devolvido(s) para BepInEx\\plugins.", Color.LightGreen);
+            }
 
             AtualizarPainelStatus();
         }
@@ -670,6 +925,7 @@ namespace RepoModManager
             if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: false)) return;
 
             Log("ADM", "--- CARIMBAR net_sync.dat (SEM BAIXAR OU ALTERAR MODS) ---", Color.Gold);
+            await Task.Run(() => SyncConfigService.GarantirEstruturaAdmin(_pastaJogo, (tag, msg) => LogSeguro(tag, msg, Color.Gold)));
             await SincronizarEstadoGitHubAsync();
 
             if (BloquearSeInstaladorDesatualizado()) return;
@@ -688,18 +944,6 @@ namespace RepoModManager
 
             await Task.Run(() =>
             {
-                foreach (var par in arquivosRemotos)
-                {
-                    if (!SyncConfigService.EhArquivoConfigBepInEx(par.Key)) continue;
-                    string caminhoDisco = SyncConfigService.CombinarCaminhoRelativo(_pastaJogo, par.Key);
-                    if (File.Exists(caminhoDisco))
-                    {
-                        string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
-                        if (string.Equals(shaDisco, par.Value, StringComparison.OrdinalIgnoreCase))
-                            SyncConfigService.RegistrarConfigBaseSeIgualAoRemoto(_pastaJogo, par.Key, caminhoDisco);
-                    }
-                }
-
                 SyncConfigService.SalvarManifestoLocal(_pastaJogo, arquivosRemotos);
                 SyncConfigService.SalvarMarcadorELog(_pastaJogo, git);
                 resumo = SyncConfigService.GerarArquivoSyncAssinado(
@@ -723,6 +967,71 @@ namespace RepoModManager
             AtualizarPainelStatus();
         }
 
+        private async Task<bool> TentarAutoCarimbarAdminAsync(bool consultarGitHubAntes = false)
+        {
+            if (!_modoAdmin || string.IsNullOrEmpty(_pastaJogo) || !File.Exists(Path.Combine(_pastaJogo, "REPO.exe")))
+                return false;
+
+            if (consultarGitHubAntes)
+            {
+                var commit = await GitHubService.ConsultarUltimoCommitAsync();
+                if (commit.Sucesso)
+                {
+                    bool precisaArvore = _ultimoCommitRemoto == null ||
+                                        !string.Equals(_ultimoCommitRemoto.CommitSha, commit.CommitSha, StringComparison.OrdinalIgnoreCase) ||
+                                        _ultimaArvoreRemota == null ||
+                                        !_ultimaArvoreRemota.Sucesso;
+
+                    if (precisaArvore)
+                    {
+                        var arvore = await GitHubService.ConsultarArvoreGitHubAsync(commit.TreeSha);
+                        if (arvore.Sucesso)
+                        {
+                            _ultimoCommitRemoto = commit;
+                            _ultimaArvoreRemota = arvore;
+                            _instaladorRemoto = arvore.Instalador;
+                        }
+                    }
+                }
+            }
+
+            if (_ultimoCommitRemoto == null || !_ultimoCommitRemoto.Sucesso ||
+                _ultimaArvoreRemota == null || !_ultimaArvoreRemota.Sucesso ||
+                _ultimaArvoreRemota.ArquivosMod.Count == 0)
+                return false;
+
+            var git = _ultimoCommitRemoto;
+            var arquivosRemotos = _ultimaArvoreRemota.ArquivosMod;
+
+            if (SyncConfigService.NetSyncJaEstaNoCommit(_pastaJogo, git.CommitSha) &&
+                SyncConfigService.ModpackEstaEmDiaComArvore(SyncConfigService.LerManifestoLocal(_pastaJogo), arquivosRemotos))
+                return false;
+
+            ResumoSyncAssinado resumo = null;
+            await Task.Run(() =>
+            {
+                if (!SyncConfigService.ArquivosOficiaisBatemComDiscoAdmin(_pastaJogo, arquivosRemotos))
+                    return;
+
+                SyncConfigService.GarantirEstruturaAdmin(_pastaJogo);
+                SyncConfigService.SalvarManifestoLocal(_pastaJogo, arquivosRemotos);
+                SyncConfigService.SalvarMarcadorELog(_pastaJogo, git);
+                resumo = SyncConfigService.GerarArquivoSyncAssinado(
+                    _pastaJogo,
+                    git.CommitSha,
+                    git.DataLocal.ToUniversalTime().ToUnixTimeSeconds(),
+                    arquivosRemotos);
+            });
+
+            if (resumo != null && resumo.Gerado)
+            {
+                Log("ADM", $"net_sync.dat atualizado automaticamente ({git.CommitCurto} | Hash={resumo.PackHash}).", Color.LightGreen);
+                return true;
+            }
+
+            return false;
+        }
+
         private void AbrirEditarWhitelistHost()
         {
             if (!_modoAdmin) return;
@@ -735,7 +1044,8 @@ namespace RepoModManager
 
             try
             {
-                string caminho = SyncConfigService.GarantirArquivoWhitelistHost(_pastaJogo);
+                SyncConfigService.GarantirEstruturaAdmin(_pastaJogo, (tag, msg) => Log(tag, msg, Color.Gold));
+                string caminho = SyncConfigService.CaminhoWhitelistHost(_pastaJogo);
                 Log("ADM", "Abrindo whitelist secreta do Host: " + caminho, Color.Gold);
                 Process.Start(new ProcessStartInfo("notepad.exe", "\"" + caminho + "\"") { UseShellExecute = true });
             }
@@ -745,13 +1055,43 @@ namespace RepoModManager
             }
         }
 
+        private void AbrirEditarListaPrivado()
+        {
+            if (!_modoAdmin) return;
+
+            if (string.IsNullOrEmpty(_pastaJogo) || !File.Exists(Path.Combine(_pastaJogo, "REPO.exe")))
+            {
+                Log("ERRO", "Selecione primeiro a pasta correta do R.E.P.O. (botao 'Alterar Pasta').", Color.Salmon);
+                return;
+            }
+
+            try
+            {
+                SyncConfigService.GarantirEstruturaAdmin(_pastaJogo, (tag, msg) => Log(tag, msg, Color.Gold));
+                string caminho = SyncConfigService.CaminhoArquivoListaPrivado(_pastaJogo);
+                Log("ADM", "Abrindo lista do Servidor Publico: " + caminho, Color.Gold);
+                Process.Start(new ProcessStartInfo("notepad.exe", "\"" + caminho + "\"") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Log("ERRO", "Nao foi possivel abrir o Privado.txt: " + ex.Message, Color.Salmon);
+            }
+        }
+
         // ============================================================
-        // FLUXO INICIAL + CHECAGEM DO INSTALADOR
+        // FLUXO INICIAL + CHECAGEM DO INSTALADOR + TIMER DE 5 MINUTOS
         // ============================================================
         private async Task InicializarAsync()
         {
             DefinirControlesAtivos(false);
             Log("INFO", "Iniciando Gerenciador v" + AppConfig.VersaoApp + "...", Color.LightSkyBlue);
+
+            // Restaura login persistente do ADM (caixinhas de ignorar sempre iniciam desmarcadas)
+            if (AppConfig.VerificarSessaoAdminSalva())
+            {
+                AplicarVisualModoAdmin(true);
+                Log("ADM", "Sessao de Administrador restaurada automaticamente.", Color.Gold);
+            }
 
             string exePath = Application.ExecutablePath;
             _ = Task.Run(() => GameStorageService.LimparExecutaveisAntigos(_argsInicio, exePath));
@@ -759,21 +1099,24 @@ namespace RepoModManager
 
             await SincronizarEstadoGitHubAsync();
 
+            _pastaJogo = await Task.Run(() => GameStorageService.EncontrarPastaRepo());
+
             if (_instaladorDesatualizado)
             {
                 Log("AVISO", "INSTALADOR DESATUALIZADO! Clique em 'Atualizar Instalador (Nova versao!)' para continuar.", Color.Salmon);
-                _pastaJogo = await Task.Run(() => GameStorageService.EncontrarPastaRepo());
                 lblCaminhoJogo.Text = string.IsNullOrEmpty(_pastaJogo)
                     ? "Atualize o instalador antes de continuar."
                     : "Pasta: " + _pastaJogo;
 
                 AtualizarPainelStatus();
                 DefinirControlesAtivos(true);
+                AtualizarEstadoJogoAberto();
                 btnAtualizarInstalador.Focus();
+
+                _timerVerificacaoPeriodica.Start();
+                _timerMonitorJogo.Start();
                 return;
             }
-
-            _pastaJogo = await Task.Run(() => GameStorageService.EncontrarPastaRepo());
 
             if (string.IsNullOrEmpty(_pastaJogo))
             {
@@ -786,10 +1129,77 @@ namespace RepoModManager
                 lblCaminhoJogo.Text = "Pasta: " + _pastaJogo;
                 Log("OK", "R.E.P.O. localizado em: " + _pastaJogo, Color.LightGreen);
                 await Task.Run(() => SyncConfigService.GarantirArquivoSyncAtualizado(_pastaJogo, _ultimoCommitRemoto));
+                await TentarAutoCarimbarAdminAsync();
             }
 
             AtualizarPainelStatus();
+            if (ModsEstaoDesatualizados() && !(_modoAdmin && _ignorarUpdateMods))
+                Log("AVISO", "Mods desatualizados em relacao ao GitHub! Clique em 'Baixar / Atualizar' quando quiser.", Color.Salmon);
+
             DefinirControlesAtivos(true);
+            AtualizarEstadoJogoAberto();
+
+            _timerVerificacaoPeriodica.Start();
+            _timerMonitorJogo.Start();
+        }
+
+        private async Task VerificacaoPeriodicaAsync()
+        {
+            if (_ocupado || _verificandoPeriodicamente || IsDisposed || Disposing)
+                return;
+
+            _verificandoPeriodicamente = true;
+            try
+            {
+                bool instaladorEstavaDesatualizado = _instaladorDesatualizado;
+                bool modsEstavamDesatualizados = ModsEstaoDesatualizados();
+
+                var commit = await GitHubService.ConsultarUltimoCommitAsync();
+                if (!commit.Sucesso)
+                    return;
+
+                // Se o commit nao mudou desde a ultima checagem, evita requisicao extra da arvore
+                bool precisaLerArvore = _ultimoCommitRemoto == null ||
+                                        !string.Equals(_ultimoCommitRemoto.CommitSha, commit.CommitSha, StringComparison.OrdinalIgnoreCase) ||
+                                        _ultimaArvoreRemota == null ||
+                                        !_ultimaArvoreRemota.Sucesso;
+
+                if (precisaLerArvore)
+                {
+                    var arvore = await GitHubService.ConsultarArvoreGitHubAsync(commit.TreeSha);
+                    if (!arvore.Sucesso)
+                        return;
+
+                    _ultimoCommitRemoto = commit;
+                    _ultimaArvoreRemota = arvore;
+                    _instaladorRemoto = arvore.Instalador;
+
+                    if (_instaladorRemoto != null && !string.IsNullOrEmpty(_shaExeLocal))
+                        _instaladorDesatualizado = !string.Equals(_shaExeLocal, _instaladorRemoto.Sha, StringComparison.OrdinalIgnoreCase);
+                    else
+                        _instaladorDesatualizado = false;
+                }
+
+                await TentarAutoCarimbarAdminAsync();
+                AtualizarBotaoInstalador(_instaladorDesatualizado);
+                AtualizarPainelStatus();
+                DefinirControlesAtivos(!_ocupado);
+
+                if (_instaladorDesatualizado && !instaladorEstavaDesatualizado)
+                {
+                    Log("AVISO", "Nova versao do instalador detectada! Botoes bloqueados ate atualizar o instalador.", Color.Salmon);
+                }
+
+                if (ModsEstaoDesatualizados() && !modsEstavamDesatualizados && !(_modoAdmin && _ignorarUpdateMods))
+                {
+                    Log("AVISO", "Nova atualizacao de mods disponivel no GitHub!", Color.Salmon);
+                }
+            }
+            catch { }
+            finally
+            {
+                _verificandoPeriodicamente = false;
+            }
         }
 
         private async Task SincronizarEstadoGitHubAsync()
@@ -845,7 +1255,7 @@ namespace RepoModManager
                 btnAtualizarInstalador.Tag = CorBotaoInstaladorDesatualizado;
                 btnAtualizarInstalador.BackColor = CorBotaoInstaladorDesatualizado;
                 btnAtualizarInstalador.ForeColor = Color.White;
-                btnAtualizarInstalador.Enabled = true;
+                btnAtualizarInstalador.Enabled = !_ocupado;
             }
             else
             {
@@ -1026,6 +1436,12 @@ namespace RepoModManager
                     return;
                 }
 
+                if (_modoAdmin)
+                {
+                    await AtualizarModoAdminAsync();
+                    return;
+                }
+
                 if (precisaBaixar)
                     Log("INFO", "Modpack ainda nao instalado neste PC. Fazendo instalacao inicial...", Color.LightSkyBlue);
                 else if (manifestoLocal.Count == 0)
@@ -1045,6 +1461,9 @@ namespace RepoModManager
                     if (Directory.Exists(gavetaOff))
                         Directory.Delete(gavetaOff, true);
 
+                    if (_modoAdmin)
+                        SyncConfigService.GarantirEstruturaAdmin(_pastaJogo);
+
                     SyncConfigService.GarantirArquivoSyncAtualizado(_pastaJogo, _ultimoCommitRemoto);
                 });
 
@@ -1056,6 +1475,8 @@ namespace RepoModManager
             await Task.Run(() =>
             {
                 GameStorageService.TrazerNossoModpackDaGavetaParaRaiz(_pastaJogo, msg => LogSeguro("INFO", msg, Color.Gold));
+                if (_modoAdmin)
+                    SyncConfigService.GarantirEstruturaAdmin(_pastaJogo);
                 SyncConfigService.GarantirArquivoSyncAtualizado(_pastaJogo, _ultimoCommitRemoto);
             });
 
@@ -1064,10 +1485,16 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // ACAO 2: BAIXAR / ATUALIZAR (IGNORA COMMITS SO DO INSTALADOR)
+        // ACAO 2: BAIXAR / ATUALIZAR (COM PRIORIDADE NO MODO ADM)
         // ============================================================
         private async Task VerificarEAtualizarAsync()
         {
+            if (_modoAdmin)
+            {
+                await AtualizarModoAdminAsync();
+                return;
+            }
+
             if (!ValidarAmbienteAntesDeAlterar()) return;
 
             Log("ACAO", "--- VERIFICAR / ATUALIZAR MODPACK ---", Color.Cyan);
@@ -1126,7 +1553,7 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // MOTOR DE ATUALIZACAO (INCREMENTAL OU ZIP COMPLETO COM BACKUP/MERGE)
+        // MOTOR DE ATUALIZACAO (USUARIO COMUM - BACKUP LIMITE 3 + MERGE)
         // ============================================================
         private async Task ExecutarAtualizacaoInteligenteAsync(
             InfoCommitRemoto git,
@@ -1380,7 +1807,6 @@ namespace RepoModManager
                 {
                     GameStorageService.ValidarZipDoModpack(zipTemp);
 
-                    // Sempre salva backup das configs existentes antes de mexer na pasta
                     string pastaBackupConfigs = SyncConfigService.CriarBackupConfigsLocais(_pastaJogo, permitirFallbackGavetaOff: true);
                     if (!string.IsNullOrEmpty(pastaBackupConfigs))
                         LogSeguro("BACKUP", "Backup das configs salvo em: " + Path.GetFileName(pastaBackupConfigs), Color.Silver);
@@ -1404,7 +1830,6 @@ namespace RepoModManager
 
                     GameStorageService.ExtrairZipDoGitHubESalvarBase(zipTemp, _pastaJogo);
 
-                    // Se nao for reset explicito, aplica merge 3-vias (com fallback # Default value) das configs anteriores
                     if (!forcarReinstalacaoLimpa && !string.IsNullOrEmpty(pastaBackupConfigs))
                     {
                         configsPreservadas = SyncConfigService.AplicarMergePosExtracaoZip(
@@ -1601,11 +2026,27 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // AUXILIARES DE INTERFACE E VALIDACAO
+        // AUXILIARES DE INTERFACE, STATUS E CONTROLE DO JOGO
         // ============================================================
         private bool PodeIgnorarTravaInstalador()
         {
-            return _modoAdmin && _ignorarTravaExe;
+            return _modoAdmin && _ignorarUpdateLauncher;
+        }
+
+        private bool ModsEstaoDesatualizados()
+        {
+            if (string.IsNullOrEmpty(_pastaJogo)) return false;
+            if (_ultimaArvoreRemota == null || !_ultimaArvoreRemota.Sucesso) return false;
+
+            bool ativoNosso = GameStorageService.RaizTemNossoModpackIntegro(_pastaJogo);
+            bool guardadoNosso = GameStorageService.GavetaTemNossoModpack(Path.Combine(_pastaJogo, AppConfig.PastaNossoOff));
+            bool temBepInExAdmin = _modoAdmin && Directory.Exists(Path.Combine(_pastaJogo, AppConfig.PastaBepInEx));
+
+            if (!ativoNosso && !guardadoNosso && !temBepInExAdmin)
+                return false;
+
+            var manifestoLocal = SyncConfigService.LerManifestoLocal(_pastaJogo);
+            return !SyncConfigService.ModpackEstaEmDiaComArvore(manifestoLocal, _ultimaArvoreRemota.ArquivosMod);
         }
 
         private bool BloquearSeInstaladorDesatualizado()
@@ -1638,7 +2079,7 @@ namespace RepoModManager
             {
                 Log("ERRO", "O R.E.P.O. esta aberto! Feche o jogo antes de mexer nos mods.", Color.Salmon);
                 MessageBox.Show(
-                    "O jogo R.E.P.O. esta aberto no momento.\nFeche o jogo completamente e tente novamente.",
+                    "O jogo R.E.P.O. esta aberto no momento.\nFeche o jogo completamente (ou clique em 'Fechar R.E.P.O.') e tente novamente.",
                     "Jogo em execucao", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return false;
             }
@@ -1662,9 +2103,10 @@ namespace RepoModManager
             }
             finally
             {
+                _ocupado = false;
                 DefinirProgresso(0, ProgressBarStyle.Continuous);
                 DefinirControlesAtivos(true);
-                _ocupado = false;
+                AtualizarEstadoJogoAberto();
             }
         }
 
@@ -1683,6 +2125,8 @@ namespace RepoModManager
                 lblStatusMod.ForeColor = Color.DarkRed;
                 lblStatusVersao.Text = "Modpack: Aguardando pasta do jogo";
                 lblStatusBackup.Text = "Mods Pessoais: -";
+                lblStatusServidor.Text = "Servidor (ADM): -";
+                AtualizarLayoutJanela();
                 return;
             }
 
@@ -1747,12 +2191,35 @@ namespace RepoModManager
                 lblStatusBackup.Text = "Mods Pessoais: Ativos no jogo agora (ficam salvos em backup ao habilitar NoobSupremo)";
             else
                 lblStatusBackup.Text = "Mods Pessoais: Nenhum detectado";
+
+            if (_modoAdmin)
+            {
+                var statusSv = SyncConfigService.ObterStatusServidorAdmin(_pastaJogo);
+                if (statusSv.EhPublico)
+                {
+                    lblStatusServidor.Text = $"Servidor (ADM): PUBLICO ({statusSv.QuantidadeArquivosOcultos} arquivo(s) privado(s) oculto(s))";
+                    lblStatusServidor.ForeColor = Color.FromArgb(20, 125, 118);
+                }
+                else
+                {
+                    lblStatusServidor.Text = "Servidor (ADM): PRIVADO (todos os mods ativos em plugins)";
+                    lblStatusServidor.ForeColor = Color.FromArgb(42, 102, 178);
+                }
+            }
+
+            AtualizarLayoutJanela();
         }
 
-        private void AbrirJogoSteam()
+        private async Task AbrirJogoSteamAsync()
         {
             try
             {
+                if (_modoAdmin && !_ocupado)
+                {
+                    await TentarAutoCarimbarAdminAsync(consultarGitHubAntes: true);
+                    AtualizarPainelStatus();
+                }
+
                 Log("INFO", "Abrindo R.E.P.O. pela Steam...", Color.LightSkyBlue);
                 Process.Start(new ProcessStartInfo("steam://rungameid/" + AppConfig.SteamAppId) { UseShellExecute = true });
             }
@@ -1760,6 +2227,70 @@ namespace RepoModManager
             {
                 Log("ERRO", "Nao foi possivel abrir o jogo pela Steam: " + ex.Message, Color.Salmon);
             }
+        }
+
+        private void FecharJogo()
+        {
+            try
+            {
+                Process[] processos = Process.GetProcessesByName("REPO");
+                if (processos.Length == 0)
+                {
+                    Log("INFO", "O R.E.P.O. nao esta aberto no momento.", Color.Silver);
+                    AtualizarEstadoJogoAberto();
+                    return;
+                }
+
+                int fechados = 0;
+                foreach (Process p in processos)
+                {
+                    try
+                    {
+                        if (!p.HasExited)
+                        {
+                            p.CloseMainWindow();
+                            if (!p.WaitForExit(2000) && !p.HasExited)
+                            {
+                                p.Kill();
+                                p.WaitForExit(2000);
+                            }
+                            fechados++;
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        p.Dispose();
+                    }
+                }
+
+                Log("OK", $"R.E.P.O. fechado com sucesso ({fechados} processo(s) encerrado(s)).", Color.LightGreen);
+            }
+            catch (Exception ex)
+            {
+                Log("ERRO", "Nao foi possivel fechar o R.E.P.O.: " + ex.Message, Color.Salmon);
+            }
+            finally
+            {
+                AtualizarEstadoJogoAberto();
+            }
+        }
+
+        private void AtualizarEstadoJogoAberto()
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired)
+            {
+                Invoke(new Action(AtualizarEstadoJogoAberto));
+                return;
+            }
+
+            bool abertoAgora = Process.GetProcessesByName("REPO").Length > 0;
+            _jogoAberto = abertoAgora;
+
+            btnFecharJogo.Text = abertoAgora ? "Fechar R.E.P.O. (Aberto)" : "Fechar R.E.P.O.";
+            bool liberarFechar = !_ocupado && abertoAgora && (!_instaladorDesatualizado || PodeIgnorarTravaInstalador());
+            AplicarEstadoBotao(btnFecharJogo, liberarFechar);
         }
 
         private void DefinirControlesAtivos(bool ativo)
@@ -1779,14 +2310,19 @@ namespace RepoModManager
             AplicarEstadoBotao(btnDesabilitarTodos, liberarModBotoes);
             AplicarEstadoBotao(btnAlterarPasta, liberarModBotoes);
             AplicarEstadoBotao(btnAbrirJogo, liberarModBotoes);
+            AplicarEstadoBotao(btnFecharJogo, liberarModBotoes && _jogoAberto);
 
             AplicarEstadoBotao(btnAtualizarInstalador, ativo);
             AplicarEstadoBotao(btnAdmin, ativo);
 
-            AplicarEstadoBotao(btnAdminSyncHost, liberarModBotoes && _modoAdmin);
+            // Controles do painel ADM (caixinhas ficam sempre clicaveis quando ocioso para permitir liberar a trava)
+            AplicarEstadoBotao(btnAdminServidorPublico, liberarModBotoes && _modoAdmin);
+            AplicarEstadoBotao(btnAdminServidorPrivado, liberarModBotoes && _modoAdmin);
             AplicarEstadoBotao(btnAdminCarimbarSync, liberarModBotoes && _modoAdmin);
             AplicarEstadoBotao(btnAdminWhitelist, ativo && _modoAdmin);
-            chkIgnorarTravaExe.Enabled = ativo && _modoAdmin;
+            AplicarEstadoBotao(btnAdminListaPrivado, ativo && _modoAdmin);
+            chkIgnorarUpdateLauncher.Enabled = ativo && _modoAdmin;
+            chkIgnorarUpdateMods.Enabled = ativo && _modoAdmin;
         }
 
         private void AplicarEstadoBotao(Button btn, bool habilitado)
