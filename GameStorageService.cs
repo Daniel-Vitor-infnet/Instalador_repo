@@ -1062,7 +1062,14 @@ namespace RepoModManager
             if (string.IsNullOrEmpty(caminhoArquivo) || !File.Exists(caminhoArquivo))
                 return "";
 
-            byte[] conteudo = File.ReadAllBytes(caminhoArquivo);
+            return CalcularGitBlobSha1(File.ReadAllBytes(caminhoArquivo));
+        }
+
+        public static string CalcularGitBlobSha1(byte[] conteudo)
+        {
+            if (conteudo == null)
+                return "";
+
             byte[] cabecalho = Encoding.ASCII.GetBytes("blob " + conteudo.Length + "\0");
 
             using (var sha1 = SHA1.Create())

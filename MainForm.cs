@@ -881,7 +881,20 @@ namespace RepoModManager
                 };
             }
 
-            var arvore = await GitHubService.ConsultarArvoreGitHubAsync(commit.TreeSha, repoAlvo);
+            var arvore = await GitHubService.ConsultarArvoreGitHubAsync(
+                commit.TreeSha,
+                repoAlvo,
+                permitirFallbackZip: !silencioso,
+                aoAvisoFallback: msg =>
+                {
+                    if (!silencioso)
+                        Log("AVISO", msg, Color.Gold);
+                },
+                aoProgressoZip: (pct, ind) =>
+                {
+                    if (!silencioso)
+                        DefinirProgresso(pct, ind ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous);
+                });
             if (!arvore.Sucesso || arvore.ArquivosMod.Count == 0)
             {
                 return new FonteModpack
@@ -890,7 +903,9 @@ namespace RepoModManager
                     EhBeta = paraBeta,
                     RepoGitHub = repoAlvo,
                     Commit = commit,
-                    Erro = "Não foi possível ler a lista de arquivos do repositório no GitHub."
+                    Erro = arvore.AtingiuLimiteApi
+                        ? "Limite temporário de consultas da API do GitHub e falha no modo direto."
+                        : "Não foi possível ler a lista de arquivos do repositório no GitHub."
                 };
             }
 
@@ -1076,14 +1091,13 @@ namespace RepoModManager
                 }
                 else
                 {
-                    string urlZip = GitHubService.ObterUrlZipCommit(git.CommitSha, fonte.RepoGitHub);
                     string zipTemp = Path.Combine(Path.GetTempPath(), "repo_adm_sync_" + Guid.NewGuid().ToString("N") + ".zip");
 
                     try
                     {
                         DefinirProgresso(0, ProgressBarStyle.Continuous);
-                        Log("INFO", $"Baixando pacote compactado ({fonte.RepoGitHub}) para aplicar diferenças no Modo ADM...", Color.LightSkyBlue);
-                        await GitHubService.BaixarArquivoAsync(urlZip, zipTemp, (pct, ind) =>
+                        Log("INFO", $"Obtendo pacote compactado ({fonte.RepoGitHub}) para aplicar diferenças no Modo ADM...", Color.LightSkyBlue);
+                        await GitHubService.ObterOuBaixarZipCommitAsync(git.CommitSha, fonte.RepoGitHub, zipTemp, (pct, ind) =>
                             DefinirProgresso(pct, ind ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous));
 
                         DefinirProgresso(0, ProgressBarStyle.Marquee);
@@ -1626,13 +1640,17 @@ namespace RepoModManager
             bool canalBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
 
             // 1. Consulta o repositório Estável para checar o auto-update do instalador (e mods caso o canal ativo seja Estável)
+            //    Usa modo rápido no startup (sem baixar ZIP completo automaticamente); se a API atingir limite, checa o .exe direto via raw (300 KB).
             var commitEstavel = await GitHubService.ConsultarUltimoCommitAsync(AppConfig.GitHubRepo, AppConfig.GitHubBranch);
             ResultadoArvore arvoreEstavel = null;
             if (commitEstavel.Sucesso)
-                arvoreEstavel = await GitHubService.ConsultarArvoreGitHubAsync(commitEstavel.TreeSha, AppConfig.GitHubRepo);
+                arvoreEstavel = await GitHubService.ConsultarArvoreGitHubAsync(commitEstavel.TreeSha, AppConfig.GitHubRepo, permitirFallbackZip: false);
 
             // 2. O auto-update do instalador usa sempre o repositório normal (repo_mods)
             InfoInstaladorRemoto exeEstavel = (arvoreEstavel != null && arvoreEstavel.Sucesso) ? arvoreEstavel.Instalador : null;
+            if (exeEstavel == null && commitEstavel.Sucesso)
+                exeEstavel = await GitHubService.ConsultarInstaladorDiretoRawAsync(commitEstavel.CommitSha, AppConfig.GitHubRepo);
+
             if (exeEstavel != null && !string.IsNullOrEmpty(_shaExeLocal))
             {
                 bool diferente = !string.Equals(_shaExeLocal, exeEstavel.Sha, StringComparison.OrdinalIgnoreCase);
@@ -1657,7 +1675,7 @@ namespace RepoModManager
                 var commitBeta = await GitHubService.ConsultarUltimoCommitAsync(AppConfig.GitHubRepoBeta, AppConfig.GitHubBranchBeta);
                 ResultadoArvore arvoreBeta = null;
                 if (commitBeta.Sucesso)
-                    arvoreBeta = await GitHubService.ConsultarArvoreGitHubAsync(commitBeta.TreeSha, AppConfig.GitHubRepoBeta);
+                    arvoreBeta = await GitHubService.ConsultarArvoreGitHubAsync(commitBeta.TreeSha, AppConfig.GitHubRepoBeta, permitirFallbackZip: false);
 
                 if (commitBeta.Sucesso && arvoreBeta != null && arvoreBeta.Sucesso)
                 {
@@ -1673,15 +1691,22 @@ namespace RepoModManager
                 }
                 else
                 {
+                    string erroBeta = !commitBeta.Sucesso
+                        ? commitBeta.Erro
+                        : (arvoreBeta != null && arvoreBeta.AtingiuLimiteApi
+                            ? "API do GitHub no limite temporário — clique em 'Baixar e Atualizar (Beta)' para sincronizar no modo direto."
+                            : "Não foi possível ler a lista de arquivos do repositório Beta.");
+
                     _fonteCanalAtivo = new FonteModpack
                     {
                         Sucesso = false,
                         EhBeta = true,
                         RepoGitHub = AppConfig.GitHubRepoBeta,
-                        Erro = commitBeta.Sucesso ? "Não foi possível ler a lista de arquivos do repositório Beta." : commitBeta.Erro
+                        Commit = commitBeta.Sucesso ? commitBeta : null,
+                        Erro = erroBeta
                     };
                     if (!silencioso)
-                        Log("AVISO", "Não foi possível consultar o repositório Beta agora: " + _fonteCanalAtivo.Erro, Color.Gold);
+                        Log("AVISO", erroBeta, Color.Gold);
                 }
             }
             else
@@ -1700,15 +1725,22 @@ namespace RepoModManager
                 }
                 else
                 {
+                    string erroEstavel = !commitEstavel.Sucesso
+                        ? commitEstavel.Erro
+                        : (arvoreEstavel != null && arvoreEstavel.AtingiuLimiteApi
+                            ? "API do GitHub no limite temporário — clique em 'Baixar e Atualizar Mods' para sincronizar no modo direto."
+                            : "Não foi possível ler a lista de arquivos do GitHub.");
+
                     _fonteCanalAtivo = new FonteModpack
                     {
                         Sucesso = false,
                         EhBeta = false,
                         RepoGitHub = AppConfig.GitHubRepo,
-                        Erro = commitEstavel.Sucesso ? "Não foi possível ler a lista de arquivos do GitHub." : commitEstavel.Erro
+                        Commit = commitEstavel.Sucesso ? commitEstavel : null,
+                        Erro = erroEstavel
                     };
                     if (!silencioso)
-                        Log("AVISO", "Não foi possível consultar o GitHub agora: " + _fonteCanalAtivo.Erro, Color.Gold);
+                        Log("AVISO", erroEstavel, Color.Gold);
                 }
             }
 
@@ -2320,14 +2352,13 @@ namespace RepoModManager
             }
             else if (paraBaixar.Count > AppConfig.LimiteArquivosDownloadIndividual)
             {
-                string urlZip = GitHubService.ObterUrlZipCommit(git.CommitSha, fonte.RepoGitHub);
                 string zipTemp = Path.Combine(Path.GetTempPath(), "repo_diff_" + Guid.NewGuid().ToString("N") + ".zip");
 
                 try
                 {
                     DefinirProgresso(0, ProgressBarStyle.Continuous);
-                    Log("INFO", "Muitos arquivos mudaram (" + paraBaixar.Count + "). Baixando pacote compactado para aplicar só as diferenças...", Color.LightSkyBlue);
-                    await GitHubService.BaixarArquivoAsync(urlZip, zipTemp, (pct, ind) =>
+                    Log("INFO", "Muitos arquivos mudaram (" + paraBaixar.Count + "). Obtendo pacote compactado para aplicar só as diferenças...", Color.LightSkyBlue);
+                    await GitHubService.ObterOuBaixarZipCommitAsync(git.CommitSha, fonte.RepoGitHub, zipTemp, (pct, ind) =>
                         DefinirProgresso(pct, ind ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous));
 
                     DefinirProgresso(0, ProgressBarStyle.Marquee);
@@ -2401,7 +2432,6 @@ namespace RepoModManager
         {
             var git = fonte.Commit;
             var arvoreRemota = fonte.Arquivos;
-            string urlZip = GitHubService.ObterUrlZipCommit(git.CommitSha, fonte.RepoGitHub);
             string zipTemp = Path.Combine(Path.GetTempPath(), "repo_full_" + Guid.NewGuid().ToString("N") + ".zip");
             string pastaBaseTemp = null;
             int configsPreservadas = 0;
@@ -2409,8 +2439,8 @@ namespace RepoModManager
             try
             {
                 DefinirProgresso(0, ProgressBarStyle.Continuous);
-                Log("INFO", $"Baixando pacote completo do GitHub ({fonte.RepoGitHub})...", Color.LightSkyBlue);
-                await GitHubService.BaixarArquivoAsync(urlZip, zipTemp, (pct, ind) =>
+                Log("INFO", $"Obtendo pacote completo do GitHub ({fonte.RepoGitHub})...", Color.LightSkyBlue);
+                await GitHubService.ObterOuBaixarZipCommitAsync(git.CommitSha, fonte.RepoGitHub, zipTemp, (pct, ind) =>
                     DefinirProgresso(pct, ind ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous));
 
                 Log("OK", "Download concluído. Validando integridade...", Color.LightGreen);
