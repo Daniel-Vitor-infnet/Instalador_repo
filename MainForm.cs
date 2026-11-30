@@ -14,6 +14,9 @@ namespace RepoModManager
         private const int IntervaloVerificacaoMs = 5 * 60 * 1000; // 5 minutos
         private const int IntervaloMonitorJogoMs = 1000;          // 1 segundo
         private const int SegundosCarenciaAberturaJogo = 25;      // Carência enquanto a Steam inicia o REPO.exe
+        private const int LarguraClientePadrao = 584;
+        private const int AlturaLogPadrao = 144;
+        private const int AlturaLogMinima = 72;
 
         private static readonly Color CorBotaoDesabilitado = Color.FromArgb(168, 173, 182);
         private static readonly Color CorBotaoInstaladorNormal = Color.FromArgb(58, 74, 100);
@@ -524,73 +527,146 @@ namespace RepoModManager
             AtualizarLayoutJanela();
         }
 
-        private void AtualizarLayoutJanela()
+        private void AtualizarLayoutJanela(bool centralizarNaTela = false)
         {
             if (IsDisposed || Disposing) return;
 
-            lblStatusServidor.Visible = ModoAdmin;
-            painelStatus.Height = ModoAdmin ? 106 : 84;
-
-            int y = painelStatus.Bottom + 6;
-
-            bool mostrarAvisoMods = ModsEstaoDesatualizados() && !(ModoAdmin && _ignorarUpdateMods);
-            if (mostrarAvisoMods)
+            SuspendLayout();
+            try
             {
-                bool ehBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
-                lblAvisoMods.Text = ehBeta
-                    ? "MODS BETA DESATUALIZADOS! Clique em \"Ativar / Atualizar Beta\" ou \"Baixar / Atualizar\"."
-                    : "MODS DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para atualizar.";
+                lblStatusServidor.Visible = ModoAdmin;
+                painelStatus.Height = ModoAdmin ? 106 : 84;
+
+                int y = painelStatus.Bottom + 6;
+
+                bool mostrarAvisoMods = ModsEstaoDesatualizados() && !(ModoAdmin && _ignorarUpdateMods);
+                if (mostrarAvisoMods)
+                {
+                    bool ehBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
+                    lblAvisoMods.Text = ehBeta
+                        ? "MODS BETA DESATUALIZADOS! Clique em \"Ativar / Atualizar Beta\" ou \"Baixar / Atualizar\"."
+                        : "MODS DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para atualizar.";
+                }
+                lblAvisoMods.Visible = mostrarAvisoMods;
+                if (mostrarAvisoMods)
+                {
+                    lblAvisoMods.Top = y;
+                    y = lblAvisoMods.Bottom + 6;
+                }
+
+                lblVersaoCentro.Top = y;
+                y = lblVersaoCentro.Bottom + 6;
+
+                btnAtualizarInstalador.Top = y;
+                y = btnAtualizarInstalador.Bottom + 10;
+
+                btnHabilitar.Top = y;
+                btnAtualizar.Top = y;
+                y += btnHabilitar.Height + 10;
+
+                btnDesabilitarNoob.Top = y;
+                btnDesabilitarTodos.Top = y;
+                y += btnDesabilitarNoob.Height + 12;
+
+                barraProgresso.Top = y;
+                y += barraProgresso.Height + 8;
+
+                lblLogTitulo.Top = y;
+                y += 20;
+
+                int topoLog = y;
+                int alturaAbaixoLog = 10 + btnAbrirJogo.Height + 10;
+                if (ModoBetaOuAdmin)
+                    alturaAbaixoLog += painelBeta.Height + 8;
+                if (ModoAdmin)
+                    alturaAbaixoLog += painelAdmin.Height + 10;
+
+                Rectangle areaUtil = ObterAreaUtilTelaAtual();
+                int bordaVertical = IsHandleCreated ? Math.Max(0, Height - ClientSize.Height) : 39;
+                int maxClientHeight = Math.Max(420, areaUtil.Height - bordaVertical - 20);
+                int espacoDisponivelLog = maxClientHeight - topoLog - alturaAbaixoLog;
+                int alturaLogAlvo = Math.Max(AlturaLogMinima, Math.Min(AlturaLogPadrao, espacoDisponivelLog));
+
+                if (txtLog.Height != alturaLogAlvo)
+                    txtLog.Height = alturaLogAlvo;
+
+                txtLog.Top = topoLog;
+                y = txtLog.Bottom + 10;
+
+                btnAbrirJogo.Top = y;
+                btnFecharJogo.Top = y;
+                y += btnAbrirJogo.Height + 10;
+
+                painelBeta.Visible = ModoBetaOuAdmin;
+                if (ModoBetaOuAdmin)
+                {
+                    painelBeta.Top = y;
+                    y = painelBeta.Bottom + 8;
+                }
+
+                painelAdmin.Visible = ModoAdmin;
+                if (ModoAdmin)
+                {
+                    painelAdmin.Top = y;
+                    y = painelAdmin.Bottom + 10;
+                }
+
+                if (ClientSize.Width != LarguraClientePadrao || ClientSize.Height != y)
+                    ClientSize = new Size(LarguraClientePadrao, y);
             }
-            lblAvisoMods.Visible = mostrarAvisoMods;
-            if (mostrarAvisoMods)
+            finally
             {
-                lblAvisoMods.Top = y;
-                y = lblAvisoMods.Bottom + 6;
+                ResumeLayout(true);
             }
 
-            lblVersaoCentro.Top = y;
-            y = lblVersaoCentro.Bottom + 6;
+            if (IsHandleCreated)
+                AjustarPosicaoDentroDaTela(centralizarNaTela);
+        }
 
-            btnAtualizarInstalador.Top = y;
-            y = btnAtualizarInstalador.Bottom + 10;
-
-            btnHabilitar.Top = y;
-            btnAtualizar.Top = y;
-            y += btnHabilitar.Height + 10;
-
-            btnDesabilitarNoob.Top = y;
-            btnDesabilitarTodos.Top = y;
-            y += btnDesabilitarNoob.Height + 12;
-
-            barraProgresso.Top = y;
-            y += barraProgresso.Height + 8;
-
-            lblLogTitulo.Top = y;
-            y += 20;
-
-            txtLog.Top = y;
-            y += txtLog.Height + 10;
-
-            btnAbrirJogo.Top = y;
-            btnFecharJogo.Top = y;
-            y += btnAbrirJogo.Height + 10;
-
-            painelBeta.Visible = ModoBetaOuAdmin;
-            if (ModoBetaOuAdmin)
+        private Rectangle ObterAreaUtilTelaAtual()
+        {
+            try
             {
-                painelBeta.Top = y;
-                y = painelBeta.Bottom + 8;
+                Screen tela = IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen;
+                if (tela != null && tela.WorkingArea.Width > 0 && tela.WorkingArea.Height > 0)
+                    return tela.WorkingArea;
             }
+            catch { }
 
-            painelAdmin.Visible = ModoAdmin;
-            if (ModoAdmin)
+            return Screen.PrimaryScreen.WorkingArea;
+        }
+
+        private void AjustarPosicaoDentroDaTela(bool centralizar)
+        {
+            if (IsDisposed || Disposing || WindowState == FormWindowState.Minimized)
+                return;
+
+            Rectangle areaUtil = ObterAreaUtilTelaAtual();
+            const int margem = 8;
+
+            int novoLeft = Left;
+            int novoTop = Top;
+
+            if (centralizar)
             {
-                painelAdmin.Top = y;
-                y = painelAdmin.Bottom + 10;
+                novoLeft = areaUtil.Left + Math.Max(0, (areaUtil.Width - Width) / 2);
+                novoTop = areaUtil.Top + Math.Max(0, (areaUtil.Height - Height) / 2);
+            }
+            else
+            {
+                if (novoLeft + Width > areaUtil.Right - margem)
+                    novoLeft = areaUtil.Right - Width - margem;
+                if (novoLeft < areaUtil.Left + margem)
+                    novoLeft = areaUtil.Left + margem;
+
+                if (novoTop + Height > areaUtil.Bottom - margem)
+                    novoTop = areaUtil.Bottom - Height - margem;
+                if (novoTop < areaUtil.Top + margem)
+                    novoTop = areaUtil.Top + margem;
             }
 
-            if (ClientSize.Height != y)
-                ClientSize = new Size(584, y);
+            if (novoLeft != Left || novoTop != Top)
+                Location = new Point(novoLeft, novoTop);
         }
 
         private Button CriarBotaoAcao(string texto, Point local, Size tamanho, Color corFundo, Font fonte = null)
@@ -1076,6 +1152,7 @@ namespace RepoModManager
             if (resumo != null && resumo.Gerado)
                 Log("OK", $"net_sync.dat assinado | Hash={resumo.PackHash} | DLLs oficiais={resumo.QuantidadeDlls}.", Color.LightGreen);
 
+            await RecalcularDivergenciasDiscoAsync();
             AtualizarPainelStatus();
         }
 
@@ -1113,6 +1190,8 @@ namespace RepoModManager
                 Log("INFO", "Sua instalação Estável não foi alterada.", Color.Silver);
                 return;
             }
+
+            _fonteCanalAtivo = fonteBeta;
 
             string pastaBackupEstavel = Path.Combine(_pastaJogo, AppConfig.PastaBackupEstavel);
             string pastaBackupBeta = Path.Combine(_pastaJogo, AppConfig.PastaBackupBeta);
@@ -1244,6 +1323,7 @@ namespace RepoModManager
                     var manifestoLocal = SyncConfigService.LerManifestoLocal(_pastaJogo);
                     int divergencias = await Task.Run(() =>
                         SyncConfigService.ContarDivergenciasNoDisco(_pastaJogo, fonteEstavel.Arquivos, manifestoLocal, modoAdmin: false));
+                    _divergenciasDiscoAtuais = divergencias;
                     bool estavelEmDia = SyncConfigService.ModpackEstaEmDiaComArvore(manifestoLocal, fonteEstavel.Arquivos) &&
                                         divergencias == 0;
 
@@ -1444,11 +1524,13 @@ namespace RepoModManager
             if (sessaoSalva == TipoAcesso.Admin)
             {
                 AplicarVisualAcesso(TipoAcesso.Admin);
+                AtualizarLayoutJanela(centralizarNaTela: true);
                 Log("ADM", "Sessão de Administrador restaurada automaticamente.", Color.Gold);
             }
             else if (sessaoSalva == TipoAcesso.Beta)
             {
                 AplicarVisualAcesso(TipoAcesso.Beta);
+                AtualizarLayoutJanela(centralizarNaTela: true);
                 Log("BETA", "Sessão de Beta Tester restaurada automaticamente.", Color.Plum);
             }
 
@@ -1908,6 +1990,7 @@ namespace RepoModManager
             int divergenciasDisco = fonteDisponivel && !precisaBaixar
                 ? await Task.Run(() => SyncConfigService.ContarDivergenciasNoDisco(_pastaJogo, _fonteCanalAtivo.Arquivos, manifestoLocal, modoAdmin: false))
                 : -1;
+            _divergenciasDiscoAtuais = divergenciasDisco;
             bool modsEmDia = fonteDisponivel &&
                              !precisaBaixar &&
                              SyncConfigService.ModpackEstaEmDiaComArvore(manifestoLocal, _fonteCanalAtivo.Arquivos) &&
@@ -2065,6 +2148,9 @@ namespace RepoModManager
             FonteModpack fonte,
             bool forcarReinstalacaoLimpa)
         {
+            if (fonte != null && fonte.Sucesso)
+                _fonteCanalAtivo = fonte;
+
             var git = fonte.Commit;
             var logLocal = SyncConfigService.LerLogLocal(_pastaJogo);
             bool ativoNaRaiz = GameStorageService.RaizTemNossoModpackIntegro(_pastaJogo);
@@ -2113,6 +2199,7 @@ namespace RepoModManager
             }
             finally
             {
+                await RecalcularDivergenciasDiscoAsync();
                 AtualizarPainelStatus();
             }
         }

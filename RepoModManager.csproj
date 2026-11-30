@@ -6,7 +6,7 @@
     <ApplicationIcon>icone.ico</ApplicationIcon>
     <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
     <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
-    <Version>3.2.0</Version>
+    <Version>3.2.1</Version>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System.IO.Compression" />
