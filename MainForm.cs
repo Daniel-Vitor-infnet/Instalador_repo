@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
+using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -72,6 +73,7 @@ namespace RepoModManager
         private Button btnAdminCarimbarSync;
         private Button btnAdminWhitelist;
         private Button btnAdminListaPublico;
+        private Button btnAdminPromoverBetaEstavel;
 
         // Timers
         private Timer _timerVerificacaoPeriodica;
@@ -415,7 +417,7 @@ namespace RepoModManager
             painelAdmin = new Panel
             {
                 Location = new Point(16, 716),
-                Size = new Size(552, 112),
+                Size = new Size(552, 154),
                 BackColor = Color.FromArgb(34, 38, 48),
                 BorderStyle = BorderStyle.FixedSingle,
                 Visible = false
@@ -500,12 +502,22 @@ namespace RepoModManager
             );
             btnAdminListaPublico.Click += (s, e) => AbrirEditarListaPublico();
 
+            btnAdminPromoverBetaEstavel = CriarBotaoAcao(
+                "Promover Beta -> Estável (Git)  |  Baixa do GitHub Beta, aplica diff e faz commit/push",
+                new Point(10, 108),
+                new Size(532, 36),
+                Color.FromArgb(24, 134, 92),
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnAdminPromoverBetaEstavel.Click += async (s, e) => await ExecutarComTravaAsync(PromoverBetaParaEstavelGitAsync);
+
             painelAdmin.Controls.Add(lblAdminTitulo);
             painelAdmin.Controls.Add(chkIgnorarUpdateLauncher);
             painelAdmin.Controls.Add(chkIgnorarUpdateMods);
             painelAdmin.Controls.Add(btnAdminCarimbarSync);
             painelAdmin.Controls.Add(btnAdminWhitelist);
             painelAdmin.Controls.Add(btnAdminListaPublico);
+            painelAdmin.Controls.Add(btnAdminPromoverBetaEstavel);
 
             Controls.Add(painelTopo);
             Controls.Add(painelStatus);
@@ -1522,6 +1534,380 @@ namespace RepoModManager
             catch (Exception ex)
             {
                 Log("ERRO", "Não foi possível abrir o " + AppConfig.ArquivoListaPublico + ": " + ex.Message, Color.Salmon);
+            }
+        }
+
+        private string SelecionarPastaRepoEstavelLocal(string caminhoInicial)
+        {
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = "Selecione a pasta local do repositório Git ESTÁVEL (repo_mods_git)";
+                if (!string.IsNullOrEmpty(caminhoInicial) && Directory.Exists(caminhoInicial))
+                    dlg.SelectedPath = caminhoInicial;
+
+                if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                    return dlg.SelectedPath.Trim();
+            }
+
+            return null;
+        }
+
+        private async Task PromoverBetaParaEstavelGitAsync()
+        {
+            if (!ModoAdmin) return;
+
+            Log("ADM", "--- PROMOVER CANAL BETA (GITHUB) -> REPO ESTÁVEL LOCAL (GIT) ---", Color.Gold);
+
+            // 1. Localiza e valida a pasta do repositório Git Estável local
+            string pastaRepoEstavel = RepoPromotionService.ObterPastaRepoEstavelSalvaOuPadrao();
+            string erroValidacao;
+            string remoteUrl;
+
+            while (!RepoPromotionService.ValidarPastaRepoEstavel(pastaRepoEstavel, out erroValidacao, out remoteUrl))
+            {
+                Log("AVISO", erroValidacao, Color.Gold);
+                var resp = MessageBox.Show(
+                    erroValidacao + "\n\nDeseja selecionar manualmente a pasta do repositório Estável (repo_mods_git)?",
+                    "Repositório Estável não localizado",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning
+                );
+                if (resp != DialogResult.Yes)
+                    return;
+
+                string escolhida = SelecionarPastaRepoEstavelLocal(pastaRepoEstavel);
+                if (string.IsNullOrEmpty(escolhida))
+                    return;
+
+                pastaRepoEstavel = escolhida;
+            }
+
+            RepoPromotionService.SalvarPastaRepoEstavel(pastaRepoEstavel);
+            Log("INFO", "Repositório Estável validado: " + pastaRepoEstavel + " (" + remoteUrl + ")", Color.LightSkyBlue);
+
+            // 2. Sincroniza o repo Estável local com origin/main se estiver limpo (evita conflitos no push)
+            DefinirProgresso(0, ProgressBarStyle.Marquee);
+            var pullRes = await Task.Run(() => RepoPromotionService.TentarPullSeLimpo(pastaRepoEstavel, (tag, msg) => LogSeguro(tag, msg, Color.LightSkyBlue)));
+            if (!pullRes.Sucesso)
+            {
+                string detalhePull = string.IsNullOrWhiteSpace(pullRes.StdErr) ? pullRes.StdOut : pullRes.StdErr;
+                Log("ERRO", "Falha no git pull do repositório Estável: " + detalhePull.Trim(), Color.Salmon);
+                MessageBox.Show(
+                    "Não foi possível sincronizar o repositório Estável antes da promoção:\n\n" + detalhePull.Trim(),
+                    "Erro no Git Pull",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error
+                );
+                return;
+            }
+
+            // 3. Baixa a árvore mais recente diretamente do GitHub BETA
+            var fonteBeta = await ObterFonteModpackAsync(paraBeta: true);
+            if (!fonteBeta.Sucesso || fonteBeta.Arquivos == null || fonteBeta.Arquivos.Count == 0)
+            {
+                Log("ERRO", "Não foi possível consultar o repositório BETA no GitHub: " + (fonteBeta.Erro ?? "erro desconhecido."), Color.Salmon);
+                return;
+            }
+
+            // 4. Calcula o diff inteligente via Git Blob SHA-1 (protege .git, RepoModManager.exe, .gitignore etc.)
+            Log("INFO", $"Comparando {fonteBeta.Arquivos.Count} arquivo(s) do Beta ({fonteBeta.Commit.CommitCurto}) contra o Estável local...", Color.LightSkyBlue);
+            PlanoPromocaoBeta plano = await Task.Run(() =>
+                RepoPromotionService.CalcularPlanoPromocao(pastaRepoEstavel, fonteBeta.Commit, fonteBeta.Arquivos));
+
+            Log("INFO",
+                $"Diff Beta -> Estável: +{plano.Adicionados.Count} adicionado(s), ~{plano.ModificadosMod.Count} mod(s)/arquivo(s), " +
+                $"~{plano.ModificadosConfig.Count} config(s), -{plano.Removidos.Count} removido(s), " +
+                $"={plano.Inalterados} inalterado(s) ({plano.ProtegidosIgnorados} arquivo(s) do repo protegidos).",
+                Color.LightSkyBlue);
+
+            string statusGitAtual = await Task.Run(() => RepoPromotionService.ObterStatusCurtoGit(pastaRepoEstavel));
+
+            if (plano.TotalMudancas == 0)
+            {
+                DefinirProgresso(100, ProgressBarStyle.Continuous);
+                if (string.IsNullOrWhiteSpace(statusGitAtual))
+                {
+                    Log("OK", "O repositório Estável local já está 100% igual ao canal BETA online!", Color.LightGreen);
+                    MessageBox.Show(
+                        $"O repositório Estável ({pastaRepoEstavel}) já está 100% idêntico ao canal BETA online ({fonteBeta.Commit.CommitCurto})!\n\nNenhuma alteração necessária.",
+                        "Já sincronizado",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information
+                    );
+                    return;
+                }
+
+                var respPendente = MessageBox.Show(
+                    "Os arquivos do modpack já são idênticos ao Beta online, mas existem alterações locais pendentes no Git em:\n" +
+                    pastaRepoEstavel + "\n\nDeseja fazer commit + push dessas alterações agora?",
+                    "Alterações locais pendentes no Git",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (respPendente != DialogResult.Yes)
+                    return;
+            }
+
+            // 5. Exibe janela de prévia detalhada + opção de commit/push automático
+            string tituloSugerido = RepoPromotionService.GerarMensagemCommitSugerida(plano, out string corpoDetalhado);
+            bool fazerGitCommitPush;
+            string tituloFinal;
+            bool alterarPasta;
+
+            if (!MostrarDialogoConfirmacaoPromocao(
+                plano,
+                tituloSugerido,
+                out tituloFinal,
+                out fazerGitCommitPush,
+                out alterarPasta))
+            {
+                if (alterarPasta)
+                {
+                    string novaPasta = SelecionarPastaRepoEstavelLocal(pastaRepoEstavel);
+                    if (!string.IsNullOrEmpty(novaPasta))
+                    {
+                        RepoPromotionService.SalvarPastaRepoEstavel(novaPasta);
+                        Log("INFO", "Pasta do repositório Estável atualizada para: " + novaPasta + ". Clique novamente para analisar.", Color.Gold);
+                    }
+                }
+                else
+                {
+                    Log("INFO", "Promoção Beta -> Estável cancelada pelo administrador.", Color.Silver);
+                }
+                return;
+            }
+
+            // 6. Aplica SOMENTE as diferenças no disco do repo Estável (sem sobrescrever .git/.exe/arquivos intactos)
+            if (plano.TotalMudancas > 0)
+            {
+                Log("ADM", $"Aplicando {plano.TotalMudancas} mudança(s) em '{pastaRepoEstavel}'...", Color.Gold);
+                await RepoPromotionService.AplicarPlanoNoDiscoAsync(
+                    plano,
+                    (pct, ind) => DefinirProgresso(pct, ind ? ProgressBarStyle.Marquee : ProgressBarStyle.Continuous),
+                    (tag, msg) => LogSeguro(tag, msg, tag == "DEL" ? Color.Silver : Color.LightSkyBlue)
+                );
+                Log("OK", $"Arquivos atualizados em '{pastaRepoEstavel}' (+{plano.Adicionados.Count}, ~{plano.ModificadosMod.Count + plano.ModificadosConfig.Count}, -{plano.Removidos.Count}).", Color.LightGreen);
+            }
+
+            // 7. Executa git add + commit + push no repositório Estável (se marcado)
+            if (fazerGitCommitPush)
+            {
+                DefinirProgresso(0, ProgressBarStyle.Marquee);
+                string msgTitulo = string.IsNullOrWhiteSpace(tituloFinal) ? tituloSugerido : tituloFinal.Trim();
+                var resGit = await Task.Run(() =>
+                    RepoPromotionService.ExecutarCommitEPush(
+                        pastaRepoEstavel,
+                        plano,
+                        msgTitulo,
+                        corpoDetalhado,
+                        (tag, msg) => LogSeguro(tag, msg, Color.Cyan)));
+
+                if (!resGit.Sucesso)
+                {
+                    string erroGit = string.IsNullOrWhiteSpace(resGit.StdErr) ? resGit.StdOut : resGit.StdErr;
+                    Log("ERRO", "Os arquivos foram aplicados no disco, mas o Git falhou: " + erroGit.Trim(), Color.Salmon);
+                    MessageBox.Show(
+                        "Os arquivos foram atualizados na pasta local com sucesso, mas houve um erro ao executar o Git (commit/push):\n\n" + erroGit.Trim(),
+                        "Erro no Git Push",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error
+                    );
+                    return;
+                }
+
+                DefinirProgresso(100, ProgressBarStyle.Continuous);
+                Log("OK", "Repositório Estável atualizado e enviado com sucesso para o GitHub (" + AppConfig.GitHubRepo + ")!", Color.LightGreen);
+                if (!string.IsNullOrWhiteSpace(resGit.StdErr))
+                {
+                    foreach (string linha in resGit.StdErr.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        Log("GIT", linha.Trim(), Color.Silver);
+                }
+
+                await SincronizarEstadoRemotoAsync(silencioso: true);
+
+                MessageBox.Show(
+                    $"Promoção Beta -> Estável concluída e enviada para o GitHub!\n\n" +
+                    $"Adicionados: {plano.Adicionados.Count}\n" +
+                    $"Mods/Arquivos atualizados: {plano.ModificadosMod.Count}\n" +
+                    $"Configs atualizadas: {plano.ModificadosConfig.Count}\n" +
+                    $"Removidos: {plano.Removidos.Count}\n" +
+                    $"Inalterados: {plano.Inalterados}",
+                    "Promoção concluída",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
+            }
+            else
+            {
+                DefinirProgresso(100, ProgressBarStyle.Continuous);
+                Log("OK", "Arquivos aplicados localmente em '" + pastaRepoEstavel + "' (commit/push desmarcado pelo ADM).", Color.LightGreen);
+                MessageBox.Show(
+                    $"Arquivos aplicados localmente em:\n{pastaRepoEstavel}\n\n" +
+                    $"Adicionados: {plano.Adicionados.Count}\n" +
+                    $"Mods/Arquivos atualizados: {plano.ModificadosMod.Count}\n" +
+                    $"Configs atualizadas: {plano.ModificadosConfig.Count}\n" +
+                    $"Removidos: {plano.Removidos.Count}\n\n" +
+                    "O commit/push não foi executado (opção desmarcada).",
+                    "Diff aplicado localmente",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
+            }
+        }
+
+        private bool MostrarDialogoConfirmacaoPromocao(
+            PlanoPromocaoBeta plano,
+            string tituloSugerido,
+            out string tituloFinal,
+            out bool fazerGitCommitPush,
+            out bool alterarPasta)
+        {
+            tituloFinal = tituloSugerido;
+            fazerGitCommitPush = true;
+            alterarPasta = false;
+
+            using (var dlg = new Form())
+            {
+                dlg.Text = "Confirmar Promoção: Beta (GitHub) -> Estável (Git)";
+                dlg.ClientSize = new Size(620, 470);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.BackColor = Color.FromArgb(245, 246, 248);
+                dlg.Font = new Font("Segoe UI", 9F);
+
+                var lblOrigem = new Label
+                {
+                    Text = $"Origem (Online): {AppConfig.GitHubRepoBeta} @ {plano.CommitBeta.CommitCurto} ({plano.CommitBeta.DataLocal:dd/MM/yyyy HH:mm})",
+                    AutoSize = true,
+                    Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                    Location = new Point(14, 12)
+                };
+
+                var lblDestino = new Label
+                {
+                    Text = "Destino (Local): " + plano.PastaRepoEstavel,
+                    AutoEllipsis = true,
+                    Size = new Size(465, 20),
+                    ForeColor = Color.FromArgb(65, 72, 84),
+                    Location = new Point(14, 34)
+                };
+
+                var btnTrocarRepo = new Button
+                {
+                    Text = "Alterar Pasta",
+                    Location = new Point(488, 30),
+                    Size = new Size(118, 25)
+                };
+                bool clicouAlterarPasta = false;
+                btnTrocarRepo.Click += (s, e) =>
+                {
+                    clicouAlterarPasta = true;
+                    dlg.DialogResult = DialogResult.Cancel;
+                    dlg.Close();
+                };
+
+                var lblResumo = new Label
+                {
+                    Text = $"Resumo: +{plano.Adicionados.Count} adicionado(s)  |  ~{plano.ModificadosMod.Count} mod(s)/arquivo(s)  |  ~{plano.ModificadosConfig.Count} config(s)  |  -{plano.Removidos.Count} removido(s)  |  ={plano.Inalterados} intacto(s)",
+                    AutoSize = true,
+                    ForeColor = Color.FromArgb(24, 96, 62),
+                    Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                    Location = new Point(14, 62)
+                };
+
+                var txtLista = new RichTextBox
+                {
+                    Location = new Point(14, 84),
+                    Size = new Size(592, 232),
+                    ReadOnly = true,
+                    BackColor = Color.FromArgb(24, 27, 32),
+                    ForeColor = Color.FromArgb(225, 230, 238),
+                    Font = new Font("Consolas", 8.5F),
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+
+                var sb = new StringBuilder();
+                foreach (string f in plano.Adicionados) sb.AppendLine("[+ ADD] " + f);
+                foreach (string f in plano.ModificadosMod) sb.AppendLine("[~ MOD] " + f);
+                foreach (string f in plano.ModificadosConfig) sb.AppendLine("[~ CFG] " + f);
+                foreach (string f in plano.Removidos) sb.AppendLine("[- DEL] " + f);
+                if (sb.Length == 0)
+                    sb.AppendLine("(Apenas alterações locais já existentes em repo_mods_git serão commitadas/enviadas)");
+                sb.AppendLine();
+                sb.AppendLine($"Protegidos (nunca alterados): .git, RepoModManager.exe, .gitignore, README, etc. ({plano.ProtegidosIgnorados} arquivo(s)).");
+                txtLista.Text = sb.ToString();
+
+                var lblMsg = new Label
+                {
+                    Text = "Mensagem do commit (repo_mods_git):",
+                    AutoSize = true,
+                    Location = new Point(14, 326)
+                };
+
+                var txtMsg = new TextBox
+                {
+                    Location = new Point(14, 346),
+                    Size = new Size(592, 24),
+                    Text = tituloSugerido
+                };
+
+                var chkGitPush = new CheckBox
+                {
+                    Text = "Fazer git add + commit + push automaticamente em repo_mods_git após aplicar os arquivos",
+                    AutoSize = true,
+                    Checked = true,
+                    Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                    Location = new Point(14, 380)
+                };
+                chkGitPush.CheckedChanged += (s, e) => txtMsg.Enabled = chkGitPush.Checked;
+
+                var btnConfirmar = new Button
+                {
+                    Text = "Aplicar e Sincronizar",
+                    DialogResult = DialogResult.OK,
+                    BackColor = Color.FromArgb(24, 134, 92),
+                    ForeColor = Color.White,
+                    FlatStyle = FlatStyle.Flat,
+                    Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                    Location = new Point(358, 418),
+                    Size = new Size(156, 34)
+                };
+                btnConfirmar.FlatAppearance.BorderSize = 0;
+
+                var btnCancelar = new Button
+                {
+                    Text = "Cancelar",
+                    DialogResult = DialogResult.Cancel,
+                    Location = new Point(522, 418),
+                    Size = new Size(84, 34)
+                };
+
+                dlg.Controls.Add(lblOrigem);
+                dlg.Controls.Add(lblDestino);
+                dlg.Controls.Add(btnTrocarRepo);
+                dlg.Controls.Add(lblResumo);
+                dlg.Controls.Add(txtLista);
+                dlg.Controls.Add(lblMsg);
+                dlg.Controls.Add(txtMsg);
+                dlg.Controls.Add(chkGitPush);
+                dlg.Controls.Add(btnConfirmar);
+                dlg.Controls.Add(btnCancelar);
+                dlg.AcceptButton = btnConfirmar;
+                dlg.CancelButton = btnCancelar;
+
+                var resultado = dlg.ShowDialog(this);
+                alterarPasta = clicouAlterarPasta;
+
+                if (resultado == DialogResult.OK)
+                {
+                    tituloFinal = txtMsg.Text;
+                    fazerGitCommitPush = chkGitPush.Checked;
+                    return true;
+                }
+
+                return false;
             }
         }
 
@@ -3128,6 +3514,7 @@ namespace RepoModManager
             AplicarEstadoBotao(btnAdminCarimbarSync, liberarModBotoes && ModoAdmin);
             AplicarEstadoBotao(btnAdminWhitelist, ativo && ModoAdmin);
             AplicarEstadoBotao(btnAdminListaPublico, ativo && ModoAdmin);
+            AplicarEstadoBotao(btnAdminPromoverBetaEstavel, ativo && ModoAdmin);
             chkIgnorarUpdateLauncher.Enabled = ativo && ModoAdmin;
             chkIgnorarUpdateMods.Enabled = ativo && ModoAdmin;
         }

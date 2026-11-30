@@ -98,6 +98,13 @@ namespace RepoModManager
             "beta_session.dat"
         );
 
+        public static readonly string CaminhoConfigRepoEstavelLocal = Path.Combine(
+            PastaDadosAppLocal,
+            "caminho_repo_estavel.txt"
+        );
+
+        public const string PastaRepoEstavelPadrao = @"D:\Drive\Backup_PC\Games\REPO\repo_mods_git";
+
         public static bool ValidarSenhaAdmin(string senhaDigitada)
         {
             return ValidarTokenXor(senhaDigitada, AdminMask, AdminToken);
