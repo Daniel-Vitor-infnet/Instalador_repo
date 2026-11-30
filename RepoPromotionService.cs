@@ -336,12 +336,55 @@ namespace RepoModManager
 
             if (!string.IsNullOrWhiteSpace(status.StdOut))
             {
-                aoLog?.Invoke("AVISO", "repo_mods_git possui alterações locais não commitadas; pulando git pull automático antes do diff.");
+                aoLog?.Invoke("AVISO", "repo_mods_git possui alterações locais não commitadas; pulando sincronização automática antes do diff.");
                 return new ResultadoComandoGit { ExitCode = 0, StdOut = "Working tree com alterações locais." };
             }
 
-            aoLog?.Invoke("GIT", "Sincronizando repo_mods_git com origin/" + AppConfig.GitHubBranch + " (git pull --ff-only)...");
-            return ExecutarGit(pastaRepoEstavel, "pull --ff-only origin " + AppConfig.GitHubBranch);
+            string branch = AppConfig.GitHubBranch;
+            aoLog?.Invoke("GIT", "Consultando origin/" + branch + " no repositório Estável (git fetch)...");
+            var fetchRes = ExecutarGit(pastaRepoEstavel, "fetch origin " + branch);
+            if (!fetchRes.Sucesso)
+                return fetchRes;
+
+            var headRes = ExecutarGit(pastaRepoEstavel, "rev-parse HEAD");
+            var remoteRes = ExecutarGit(pastaRepoEstavel, "rev-parse FETCH_HEAD");
+            if (headRes.Sucesso && remoteRes.Sucesso)
+            {
+                string headSha = headRes.StdOut.Trim();
+                string fetchSha = remoteRes.StdOut.Trim();
+
+                if (string.Equals(headSha, fetchSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    aoLog?.Invoke("GIT", "repo_mods_git já está sincronizado com origin/" + branch + ".");
+                    return new ResultadoComandoGit { ExitCode = 0, StdOut = "Already up to date." };
+                }
+
+                // Se FETCH_HEAD já é ancestral de HEAD, o repo local está à frente (commits prontos para push)
+                var localAhead = ExecutarGit(pastaRepoEstavel, "merge-base --is-ancestor FETCH_HEAD HEAD");
+                if (localAhead.Sucesso)
+                {
+                    aoLog?.Invoke("GIT", "repo_mods_git já contém origin/" + branch + " (commits locais à frente).");
+                    return new ResultadoComandoGit { ExitCode = 0, StdOut = "Local branch ahead of origin." };
+                }
+
+                // Se HEAD é ancestral de FETCH_HEAD, fast-forward limpo é seguro
+                var canFf = ExecutarGit(pastaRepoEstavel, "merge-base --is-ancestor HEAD FETCH_HEAD");
+                if (canFf.Sucesso)
+                {
+                    aoLog?.Invoke("GIT", "Atualizando repo_mods_git com origin/" + branch + " (git merge --ff-only)...");
+                    return ExecutarGit(pastaRepoEstavel, "merge --ff-only FETCH_HEAD");
+                }
+
+                return new ResultadoComandoGit
+                {
+                    ExitCode = 1,
+                    StdErr = "O repositório Estável local divergiu de origin/" + branch +
+                             " (há commits diferentes no local e no GitHub). Resolva a divergência no Git antes de promover."
+                };
+            }
+
+            aoLog?.Invoke("GIT", "Sincronizando repo_mods_git com origin/" + branch + " (git pull --ff-only)...");
+            return ExecutarGit(pastaRepoEstavel, "pull --ff-only origin " + branch);
         }
 
         public static ResultadoComandoGit ExecutarCommitEPush(
@@ -468,8 +511,8 @@ namespace RepoModManager
                         };
                     }
 
+                    var taskErr = Task.Run(() => proc.StandardError.ReadToEnd());
                     string stdOut = proc.StandardOutput.ReadToEnd();
-                    string stdErr = proc.StandardError.ReadToEnd();
                     if (!proc.WaitForExit(120000))
                     {
                         try { proc.Kill(); } catch { }
@@ -480,11 +523,26 @@ namespace RepoModManager
                         };
                     }
 
+                    string stdErr = "";
+                    try
+                    {
+                        if (taskErr.Wait(5000))
+                            stdErr = taskErr.Result ?? "";
+                    }
+                    catch { }
+
+                    stdOut = stdOut ?? "";
+                    if (proc.ExitCode != 0 && PareceErroPermissaoGit(stdErr, stdOut))
+                    {
+                        stdErr = (stdErr + "\n\nDica: erro de permissão NTFS na pasta .git (arquivos criados anteriormente como Administrador). " +
+                                  "Execute o RepoModManager como Administrador ou garanta permissão herdável de Controle Total ao seu usuário na pasta do repositório.").Trim();
+                    }
+
                     return new ResultadoComandoGit
                     {
                         ExitCode = proc.ExitCode,
-                        StdOut = stdOut ?? "",
-                        StdErr = stdErr ?? ""
+                        StdOut = stdOut,
+                        StdErr = stdErr
                     };
                 }
             }
@@ -496,6 +554,19 @@ namespace RepoModManager
                     StdErr = ex.Message
                 };
             }
+        }
+
+        private static bool PareceErroPermissaoGit(string stdErr, string stdOut)
+        {
+            string texto = (stdErr ?? "") + "\n" + (stdOut ?? "");
+            return texto.IndexOf("update_ref failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("couldn't set", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("dubious ownership", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("Permission denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("Access is denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("unable to unlink", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("unable to create file", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("could not lock", StringComparison.OrdinalIgnoreCase) >= 0;
         }
     }
 }
