@@ -55,24 +55,31 @@ namespace RepoModManager
             return client;
         }
 
-        public static string ObterUrlZipCommit(string commitSha)
+        public static string ObterUrlZipCommit(string commitSha, string repo = AppConfig.GitHubRepo)
         {
-            return $"https://github.com/{AppConfig.GitHubUsuario}/{AppConfig.GitHubRepo}/archive/{commitSha}.zip";
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+            return $"https://github.com/{AppConfig.GitHubUsuario}/{nomeRepo}/archive/{commitSha}.zip";
         }
 
-        public static string ObterUrlArquivoRaw(string commitSha, string caminhoRelativo)
+        public static string ObterUrlArquivoRaw(string commitSha, string caminhoRelativo, string repo = AppConfig.GitHubRepo)
         {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
             string caminhoEscapado = string.Join("/", caminhoRelativo.Split('/').Select(Uri.EscapeDataString));
-            return $"https://raw.githubusercontent.com/{AppConfig.GitHubUsuario}/{AppConfig.GitHubRepo}/{commitSha}/{caminhoEscapado}";
+            return $"https://raw.githubusercontent.com/{AppConfig.GitHubUsuario}/{nomeRepo}/{commitSha}/{caminhoEscapado}";
         }
 
-        public static async Task<InfoCommitRemoto> ConsultarUltimoCommitAsync()
+        public static async Task<InfoCommitRemoto> ConsultarUltimoCommitAsync(
+            string repo = AppConfig.GitHubRepo,
+            string branch = AppConfig.GitHubBranch)
         {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+            string nomeBranch = string.IsNullOrEmpty(branch) ? AppConfig.GitHubBranch : branch;
+
             return await Task.Run(() =>
             {
                 try
                 {
-                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{AppConfig.GitHubRepo}/commits/{AppConfig.GitHubBranch}";
+                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/commits/{nomeBranch}";
                     using (var client = CriarWebClient())
                     {
                         string json = client.DownloadString(url);
@@ -108,11 +115,11 @@ namespace RepoModManager
                 catch (WebException ex)
                 {
                     if (ex.Response is HttpWebResponse resp && (int)resp.StatusCode == 403)
-                        return new InfoCommitRemoto { Sucesso = false, Erro = "Limite temporario de consultas do GitHub." };
+                        return new InfoCommitRemoto { Sucesso = false, Erro = "Limite temporário de consultas do GitHub." };
                     if (ex.Response is HttpWebResponse resp404 && (int)resp404.StatusCode == 404)
-                        return new InfoCommitRemoto { Sucesso = false, Erro = "Repositorio ou branch nao encontrados." };
+                        return new InfoCommitRemoto { Sucesso = false, Erro = "Repositório ou branch não encontrados." };
 
-                    return new InfoCommitRemoto { Sucesso = false, Erro = "Sem conexao com a internet." };
+                    return new InfoCommitRemoto { Sucesso = false, Erro = "Sem conexão com a internet." };
                 }
                 catch (Exception ex)
                 {
@@ -121,14 +128,19 @@ namespace RepoModManager
             });
         }
 
-        public static async Task<ResumoCommits> ConsultarHistoricoCommitsAsync(string shaAntigo, string shaNovo)
+        public static async Task<ResumoCommits> ConsultarHistoricoCommitsAsync(
+            string shaAntigo,
+            string shaNovo,
+            string repo = AppConfig.GitHubRepo)
         {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+
             return await Task.Run(() =>
             {
                 var resumo = new ResumoCommits();
                 try
                 {
-                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{AppConfig.GitHubRepo}/compare/{shaAntigo}...{shaNovo}";
+                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/compare/{shaAntigo}...{shaNovo}";
                     using (var client = CriarWebClient())
                     {
                         string json = client.DownloadString(url);
@@ -156,8 +168,12 @@ namespace RepoModManager
             });
         }
 
-        public static async Task<ResultadoArvore> ConsultarArvoreGitHubAsync(string treeSha)
+        public static async Task<ResultadoArvore> ConsultarArvoreGitHubAsync(
+            string treeSha,
+            string repo = AppConfig.GitHubRepo)
         {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+
             return await Task.Run(() =>
             {
                 var resultado = new ResultadoArvore();
@@ -166,7 +182,7 @@ namespace RepoModManager
 
                 try
                 {
-                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{AppConfig.GitHubRepo}/git/trees/{treeSha}?recursive=1";
+                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/git/trees/{treeSha}?recursive=1";
                     using (var client = CriarWebClient())
                     {
                         string json = client.DownloadString(url);
@@ -228,9 +244,12 @@ namespace RepoModManager
             });
         }
 
-        public static async Task<byte[]> BaixarArquivoRawAsync(string commitSha, string caminhoRelativo)
+        public static async Task<byte[]> BaixarArquivoRawAsync(
+            string commitSha,
+            string caminhoRelativo,
+            string repo = AppConfig.GitHubRepo)
         {
-            string url = ObterUrlArquivoRaw(commitSha, caminhoRelativo);
+            string url = ObterUrlArquivoRaw(commitSha, caminhoRelativo, repo);
             using (var client = CriarWebClient())
             {
                 return await client.DownloadDataTaskAsync(new Uri(url));

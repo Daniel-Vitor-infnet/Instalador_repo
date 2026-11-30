@@ -21,19 +21,28 @@ namespace RepoModManager
         }
     }
 
+    internal enum TipoAcesso
+    {
+        Nenhum,
+        Beta,
+        Admin
+    }
+
     internal static class AppConfig
     {
         // ============================================================
-        // CONFIGURACAO DO REPOSITORIO GITHUB E ASSINATURA DO CHECKLIB
-        // (A versao e lida automaticamente da tag Version no .csproj)
+        // CONFIGURAÇÃO DOS REPOSITÓRIOS GITHUB E ASSINATURA DO CHECKLIB
+        // (A versão é lida automaticamente da tag Version no .csproj)
         // ============================================================
         public static readonly string VersaoApp = ObterVersaoDoProjeto();
         public const string GitHubUsuario = "Daniel-Vitor-infnet";
         public const string GitHubRepo = "repo_mods";
         public const string GitHubBranch = "main";
+        public const string GitHubRepoBeta = "repo_mods_git_beta";
+        public const string GitHubBranchBeta = "main";
         public const string PastaInstaladorRepo = "Instalador";
 
-        // Deve ser identica a SyncSecretKey dentro do CheckLib.dll
+        // Deve ser idêntica à SyncSecretKey dentro do CheckLib.dll
         public const string ChaveAssinaturaSync = "NS_R3P0_Ch3ckL1b_2026#9f4a2c8e";
         public const string ArquivoSyncAssinado = "net_sync.dat";
         public const string ArquivoWhitelistHost = "ModsPermitidos.cfg";
@@ -44,12 +53,15 @@ namespace RepoModManager
         public const string PastaAdmin = "Admin";
         public const string PastaCheckPublic = "Check Public";
         public const string PastaCheckPublicPrivado = "Privado";
-        public const string ArquivoListaPrivado = "Privado.txt";
+        public const string ArquivoListaPublico = "Publico.txt";
 
         public const string ArquivoMarcadorNosso = ".modpack_grupo";
+        public const string ArquivoMarcadorBeta = ".modpack_beta";
         public const string ArquivoMarcadorBase = ".modpack_base_vazia";
         public const string PastaNossoOff = "_Modpack_Grupo_OFF";
         public const string PastaBackupAmigo = "_Mods_Amigo_Backup";
+        public const string PastaBackupEstavel = "_Modpack_Estavel_Backup";
+        public const string PastaBackupBeta = "_Modpack_Beta_Backup";
         public const string PastaDadosInternos = "_Modpack_Dados";
         public const string ArquivoManifesto = "manifest.txt";
         public const string PastaConfigBase = "ConfigBase";
@@ -59,9 +71,12 @@ namespace RepoModManager
 
         public static readonly UTF8Encoding Utf8SemBom = new UTF8Encoding(false);
 
-        // Validacao da senha ADM sem expor o texto puro no binario
+        // Validação das senhas ADM e Beta sem expor texto puro no binário
         private static readonly byte[] AdminMask = { 0x5A, 0x3C, 0x71, 0x29, 0x4F, 0x66 };
         private static readonly byte[] AdminToken = { 0x34, 0x53, 0x1E, 0x4B, 0x7B, 0x55 };
+
+        private static readonly byte[] BetaMask = { 0x3D, 0x4E, 0x22, 0x7A, 0x19, 0x57, 0x61, 0x2F };
+        private static readonly byte[] BetaToken = { 0x5F, 0x2B, 0x56, 0x1B, 0x6D, 0x32, 0x12, 0x5B };
 
         public static readonly string PastaDadosAppLocal = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -78,48 +93,77 @@ namespace RepoModManager
             "admin_session.dat"
         );
 
+        public static readonly string CaminhoSessaoBeta = Path.Combine(
+            PastaDadosAppLocal,
+            "beta_session.dat"
+        );
+
         public static bool ValidarSenhaAdmin(string senhaDigitada)
+        {
+            return ValidarTokenXor(senhaDigitada, AdminMask, AdminToken);
+        }
+
+        public static bool ValidarSenhaBeta(string senhaDigitada)
+        {
+            return ValidarTokenXor(senhaDigitada, BetaMask, BetaToken);
+        }
+
+        private static bool ValidarTokenXor(string senhaDigitada, byte[] mask, byte[] token)
         {
             if (string.IsNullOrEmpty(senhaDigitada))
                 return false;
 
             byte[] bytes = Encoding.UTF8.GetBytes(senhaDigitada);
-            if (bytes.Length != AdminToken.Length)
+            if (bytes.Length != token.Length)
                 return false;
 
             int diff = 0;
             for (int i = 0; i < bytes.Length; i++)
-                diff |= (bytes[i] ^ AdminMask[i]) ^ AdminToken[i];
+                diff |= (bytes[i] ^ mask[i]) ^ token[i];
 
             return diff == 0;
         }
 
-        // Sessao persistente de ADM (sobrevive a fechamentos e auto-updates do .exe)
+        // Sessões persistentes de ADM e Beta (sobrevivem a fechamentos e auto-updates do .exe)
         public static void SalvarSessaoAdmin()
         {
             try
             {
                 Directory.CreateDirectory(PastaDadosAppLocal);
-                File.WriteAllText(CaminhoSessaoAdmin, GerarTokenSessaoAdmin(), Utf8SemBom);
+                File.WriteAllText(CaminhoSessaoAdmin, GerarTokenSessao("ADM_SESSION_V1"), Utf8SemBom);
+                RemoverSessaoBeta();
+            }
+            catch { }
+        }
+
+        public static void SalvarSessaoBeta()
+        {
+            try
+            {
+                Directory.CreateDirectory(PastaDadosAppLocal);
+                File.WriteAllText(CaminhoSessaoBeta, GerarTokenSessao("BETA_SESSION_V1"), Utf8SemBom);
+                RemoverSessaoAdmin();
             }
             catch { }
         }
 
         public static bool VerificarSessaoAdminSalva()
         {
-            try
-            {
-                if (!File.Exists(CaminhoSessaoAdmin))
-                    return false;
+            return VerificarArquivoSessao(CaminhoSessaoAdmin, "ADM_SESSION_V1");
+        }
 
-                string salvo = File.ReadAllText(CaminhoSessaoAdmin, Encoding.UTF8).Trim();
-                string esperado = GerarTokenSessaoAdmin();
-                return string.Equals(salvo, esperado, StringComparison.Ordinal);
-            }
-            catch
-            {
-                return false;
-            }
+        public static bool VerificarSessaoBetaSalva()
+        {
+            return VerificarArquivoSessao(CaminhoSessaoBeta, "BETA_SESSION_V1");
+        }
+
+        public static TipoAcesso ObterSessaoSalva()
+        {
+            if (VerificarSessaoAdminSalva())
+                return TipoAcesso.Admin;
+            if (VerificarSessaoBetaSalva())
+                return TipoAcesso.Beta;
+            return TipoAcesso.Nenhum;
         }
 
         public static void RemoverSessaoAdmin()
@@ -132,9 +176,42 @@ namespace RepoModManager
             catch { }
         }
 
-        private static string GerarTokenSessaoAdmin()
+        public static void RemoverSessaoBeta()
         {
-            string payload = "ADM_SESSION_V1|" + Environment.MachineName + "|" + Environment.UserName;
+            try
+            {
+                if (File.Exists(CaminhoSessaoBeta))
+                    File.Delete(CaminhoSessaoBeta);
+            }
+            catch { }
+        }
+
+        public static void RemoverTodasSessoes()
+        {
+            RemoverSessaoAdmin();
+            RemoverSessaoBeta();
+        }
+
+        private static bool VerificarArquivoSessao(string caminho, string prefixo)
+        {
+            try
+            {
+                if (!File.Exists(caminho))
+                    return false;
+
+                string salvo = File.ReadAllText(caminho, Encoding.UTF8).Trim();
+                string esperado = GerarTokenSessao(prefixo);
+                return string.Equals(salvo, esperado, StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GerarTokenSessao(string prefixo)
+        {
+            string payload = prefixo + "|" + Environment.MachineName + "|" + Environment.UserName;
             byte[] keyBytes = Utf8SemBom.GetBytes(ChaveAssinaturaSync);
             byte[] dataBytes = Utf8SemBom.GetBytes(payload);
 
@@ -148,15 +225,15 @@ namespace RepoModManager
             }
         }
 
-        // Plugins mantidos quando "Desabilitar so ModPack" deixa o BepInEx limpo
+        // Plugins mantidos quando "Desabilitar só ModPack" deixa o BepInEx limpo
         public static readonly string[] PluginsMantidosNaBase =
         {
             "REPOConfig",
             "MenuLib"
         };
 
-        // Unicos arquivos na raiz gerenciados pelo sistema de mods
-        // (REPO.exe, REPO_Data, D3D12, UnityPlayer.dll etc. NUNCA sao tocados)
+        // Únicos arquivos na raiz gerenciados pelo sistema de mods
+        // (REPO.exe, REPO_Data, D3D12, UnityPlayer.dll etc. NUNCA são tocados)
         public static readonly string[] ArquivosRaizMod =
         {
             "winhttp.dll",
