@@ -26,6 +26,70 @@ namespace RepoModManager
         private static readonly Color CorBotaoAcessoAdmin = Color.FromArgb(178, 112, 24);
         private static readonly Color CorBotaoAcessoBeta = Color.FromArgb(118, 68, 178);
         private static readonly Color CorBotaoFecharJogo = Color.FromArgb(172, 46, 46);
+        private static readonly Color CorGraficoFundo = Color.FromArgb(30, 34, 42);
+        private static readonly Color CorGraficoDesempenho = Color.FromArgb(14, 148, 150);
+        private static readonly Color CorGraficoOriginal = Color.FromArgb(84, 100, 124);
+        private static readonly Color CorGraficoQualidade = Color.FromArgb(142, 68, 173);
+        private static readonly Color CorGraficoErro = Color.FromArgb(196, 50, 44);
+        private static readonly Color CorCanalFundo = Color.FromArgb(36, 32, 50);
+        private static readonly Color CorCanalEstavel = Color.FromArgb(34, 126, 168);
+        private static readonly Color CorCanalBeta = Color.FromArgb(124, 68, 186);
+
+        private sealed class PainelRolavel : Panel
+        {
+            public PainelRolavel()
+            {
+                DoubleBuffered = true;
+            }
+
+            protected override Point ScrollToControl(Control activeControl)
+            {
+                // Mantém a posição atual de rolagem sem dar saltos automáticos ao focar controles
+                return DisplayRectangle.Location;
+            }
+        }
+
+        private sealed class FiltroRodaMouse : IMessageFilter
+        {
+            private const int WM_MOUSEWHEEL = 0x020A;
+            private readonly MainForm _form;
+
+            public FiltroRodaMouse(MainForm form)
+            {
+                _form = form;
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                if (m.Msg != WM_MOUSEWHEEL || _form.IsDisposed || !_form.Visible)
+                    return false;
+                if (_form.painelConteudo == null || !_form.painelConteudo.AutoScroll)
+                    return false;
+
+                Point ptTela = Cursor.Position;
+                if (!_form.painelConteudo.RectangleToScreen(_form.painelConteudo.ClientRectangle).Contains(ptTela))
+                    return false;
+
+                // Se o cursor estiver sobre o log, deixa o próprio RichTextBox rolar o texto
+                if (_form.txtLog != null && _form.txtLog.Visible &&
+                    _form.txtLog.RectangleToScreen(_form.txtLog.ClientRectangle).Contains(ptTela))
+                    return false;
+
+                Control alvo = Control.FromHandle(m.HWnd);
+                if (alvo == null || alvo.FindForm() != _form)
+                    return false;
+
+                int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                int passo = delta > 0 ? -48 : 48;
+                int atual = -_form.painelConteudo.AutoScrollPosition.Y;
+                int maxScroll = Math.Max(0, _form.painelConteudo.AutoScrollMinSize.Height - _form.painelConteudo.ClientSize.Height);
+                int novoY = Math.Max(0, Math.Min(maxScroll, atual + passo));
+                if (novoY != atual)
+                    _form.painelConteudo.AutoScrollPosition = new Point(0, novoY);
+
+                return true;
+            }
+        }
 
         private sealed class FonteModpack
         {
@@ -39,6 +103,9 @@ namespace RepoModManager
         }
 
         // Controles da interface principal
+        private Panel painelTopo;
+        private PainelRolavel painelConteudo;
+        private FiltroRodaMouse _filtroRodaMouse;
         private Panel painelStatus;
         private Label lblCaminhoJogo;
         private Label lblStatusMod;
@@ -60,11 +127,24 @@ namespace RepoModManager
         private ProgressBar barraProgresso;
         private RichTextBox txtLog;
 
-        // Controles do painel Beta (visível para Beta e ADM)
+        // Painel do Modo Gráfico (Desempenho / Original / Qualidade) — visível para todos
+        private Panel painelGrafico;
+        private Label lblGraficoTitulo;
+        private Label lblGraficoAtual;
+        private Label lblGraficoDica;
+        private Button btnGraficoDesempenho;
+        private Button btnGraficoOriginal;
+        private Button btnGraficoQualidade;
+        private string _assinaturaGrafico;
+
+        // Controles do painel de Canal (Estável / Beta — visível apenas para Beta e ADM)
         private Panel painelBeta;
         private Label lblBetaTitulo;
-        private Button btnAtivarBeta;
-        private Button btnReverterEstavel;
+        private Label lblBetaAtual;
+        private Label lblBetaDica;
+        private Button btnCanalEstavel;
+        private Button btnCanalBeta;
+        private string _assinaturaCanal;
 
         // Controles exclusivos do painel ADM
         private Panel painelAdmin;
@@ -104,6 +184,8 @@ namespace RepoModManager
         {
             _argsInicio = args ?? new string[0];
             MontarInterface();
+            _filtroRodaMouse = new FiltroRodaMouse(this);
+            Application.AddMessageFilter(_filtroRodaMouse);
             ConfigurarTimers();
             Shown += async (s, e) => await InicializarAsync();
         }
@@ -119,6 +201,11 @@ namespace RepoModManager
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            if (_filtroRodaMouse != null)
+            {
+                Application.RemoveMessageFilter(_filtroRodaMouse);
+                _filtroRodaMouse = null;
+            }
             if (_timerVerificacaoPeriodica != null)
             {
                 _timerVerificacaoPeriodica.Stop();
@@ -149,11 +236,12 @@ namespace RepoModManager
             }
             catch { }
 
-            // Cabeçalho
-            var painelTopo = new Panel
+            // Cabeçalho fixo no topo
+            painelTopo = new Panel
             {
                 Dock = DockStyle.Top,
                 Height = 76,
+                Size = new Size(LarguraClientePadrao, 76),
                 BackColor = Color.FromArgb(30, 34, 42)
             };
 
@@ -174,6 +262,7 @@ namespace RepoModManager
                 CorBotaoAcessoFechado,
                 new Font("Segoe UI", 7.5F, FontStyle.Bold)
             );
+            btnAcesso.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnAcesso.Click += async (s, e) => await AlternarAcessoAsync();
 
             lblCaminhoJogo = new Label
@@ -183,7 +272,8 @@ namespace RepoModManager
                 Font = new Font("Segoe UI", 8.5F),
                 AutoEllipsis = true,
                 Size = new Size(440, 20),
-                Location = new Point(17, 42)
+                Location = new Point(17, 42),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
 
             btnAlterarPasta = CriarBotaoAcao(
@@ -193,6 +283,7 @@ namespace RepoModManager
                 Color.FromArgb(52, 58, 70),
                 new Font("Segoe UI", 8.5F)
             );
+            btnAlterarPasta.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnAlterarPasta.Click += async (s, e) => await SelecionarPastaManualAsync();
 
             painelTopo.Controls.Add(lblTitulo);
@@ -200,10 +291,20 @@ namespace RepoModManager
             painelTopo.Controls.Add(lblCaminhoJogo);
             painelTopo.Controls.Add(btnAlterarPasta);
 
+            // Área principal abaixo do cabeçalho (ativa barra de rolagem vertical automaticamente se exceder a tela)
+            painelConteudo = new PainelRolavel
+            {
+                Dock = DockStyle.Fill,
+                BackColor = BackColor,
+                AutoScroll = false
+            };
+            painelConteudo.VerticalScroll.SmallChange = 24;
+            painelConteudo.VerticalScroll.LargeChange = 96;
+
             // Cartão de Status dos Mods
             painelStatus = new Panel
             {
-                Location = new Point(16, 86),
+                Location = new Point(16, 10),
                 Size = new Size(552, 86),
                 BackColor = Color.White,
                 BorderStyle = BorderStyle.FixedSingle
@@ -279,7 +380,7 @@ namespace RepoModManager
             int larguraBtnInst = 290;
             btnAtualizarInstalador = CriarBotaoAcao(
                 "Atualizar Instalador",
-                new Point((ClientSize.Width - larguraBtnInst) / 2, 208),
+                new Point((LarguraClientePadrao - larguraBtnInst) / 2, 208),
                 new Size(larguraBtnInst, 34),
                 CorBotaoInstaladorNormal,
                 new Font("Segoe UI", 9F, FontStyle.Bold)
@@ -319,6 +420,79 @@ namespace RepoModManager
                 Color.FromArgb(196, 68, 58)
             );
             btnDesabilitarTodos.Click += async (s, e) => await ExecutarComTravaAsync(DesabilitarTodosModsAsync);
+
+            // Painel do Modo Gráfico: 3 botões grandes e um selo sempre mostrando o modo atual
+            painelGrafico = new Panel
+            {
+                Location = new Point(16, 376),
+                Size = new Size(552, 116),
+                BackColor = CorGraficoFundo,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+
+            lblGraficoTitulo = new Label
+            {
+                Text = "MODO GRÁFICO DO JOGO",
+                ForeColor = Color.FromArgb(255, 206, 94),
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                AutoSize = true,
+                Location = new Point(10, 8)
+            };
+
+            lblGraficoAtual = new Label
+            {
+                Text = "MODO ATUAL: ...",
+                ForeColor = Color.White,
+                BackColor = CorGraficoOriginal,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Size = new Size(250, 22),
+                Location = new Point(290, 6)
+            };
+
+            btnGraficoDesempenho = CriarBotaoAcao(
+                "DESEMPENHO\nMais FPS, visual leve",
+                new Point(10, 34),
+                new Size(172, 52),
+                CorGraficoDesempenho,
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnGraficoDesempenho.Click += async (s, e) => await ExecutarComTravaAsync(() => AplicarModoGraficoAsync(ModoGrafico.Desempenho));
+
+            btnGraficoOriginal = CriarBotaoAcao(
+                "ORIGINAL\nVisual padrão do jogo",
+                new Point(190, 34),
+                new Size(172, 52),
+                CorGraficoOriginal,
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnGraficoOriginal.Click += async (s, e) => await ExecutarComTravaAsync(() => AplicarModoGraficoAsync(ModoGrafico.Original));
+
+            btnGraficoQualidade = CriarBotaoAcao(
+                "QUALIDADE\nVisual mais bonito",
+                new Point(370, 34),
+                new Size(172, 52),
+                CorGraficoQualidade,
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnGraficoQualidade.Click += async (s, e) => await ExecutarComTravaAsync(() => AplicarModoGraficoAsync(ModoGrafico.Qualidade));
+
+            lblGraficoDica = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(190, 198, 210),
+                Font = new Font("Segoe UI", 8F),
+                AutoEllipsis = true,
+                Size = new Size(532, 18),
+                Location = new Point(10, 92)
+            };
+
+            painelGrafico.Controls.Add(lblGraficoTitulo);
+            painelGrafico.Controls.Add(lblGraficoAtual);
+            painelGrafico.Controls.Add(btnGraficoDesempenho);
+            painelGrafico.Controls.Add(btnGraficoOriginal);
+            painelGrafico.Controls.Add(btnGraficoQualidade);
+            painelGrafico.Controls.Add(lblGraficoDica);
 
             // Barra de progresso
             barraProgresso = new ProgressBar
@@ -372,46 +546,69 @@ namespace RepoModManager
             );
             btnFecharJogo.Click += (s, e) => FecharJogo();
 
-            // Painel do Canal Beta (exibido apenas para quem estiver logado como Beta ou ADM)
+            // Painel do Canal do ModPack (Estável / Beta — exibido apenas para quem fez login como Beta ou ADM)
             painelBeta = new Panel
             {
-                Location = new Point(16, 622),
-                Size = new Size(552, 86),
-                BackColor = Color.FromArgb(40, 34, 58),
+                Location = new Point(16, 502),
+                Size = new Size(552, 116),
+                BackColor = CorCanalFundo,
                 BorderStyle = BorderStyle.FixedSingle,
                 Visible = false
             };
 
             lblBetaTitulo = new Label
             {
-                Text = "CANAL BETA (TESTE) — repo_mods_git_beta",
+                Text = "CANAL DO MODPACK",
                 ForeColor = Color.FromArgb(212, 184, 255),
-                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
                 AutoSize = true,
-                Location = new Point(12, 7)
+                Location = new Point(10, 8)
             };
 
-            btnAtivarBeta = CriarBotaoAcao(
-                "Ativar / Atualizar Beta\nUsa o repositório repo_mods_git_beta",
-                new Point(10, 29),
-                new Size(262, 48),
-                Color.FromArgb(118, 68, 178),
-                new Font("Segoe UI", 8.5F, FontStyle.Bold)
-            );
-            btnAtivarBeta.Click += async (s, e) => await ExecutarComTravaAsync(AtivarOuAtualizarBetaAsync);
+            lblBetaAtual = new Label
+            {
+                Text = "CANAL ATUAL: ...",
+                ForeColor = Color.White,
+                BackColor = CorCanalEstavel,
+                Font = new Font("Segoe UI", 9F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Size = new Size(250, 22),
+                Location = new Point(290, 6)
+            };
 
-            btnReverterEstavel = CriarBotaoAcao(
-                "Reverter para Estável\nRestaura o backup e verifica updates",
-                new Point(280, 29),
-                new Size(262, 48),
-                Color.FromArgb(42, 122, 152),
+            btnCanalEstavel = CriarBotaoAcao(
+                "ESTÁVEL\nVersão oficial do grupo",
+                new Point(10, 34),
+                new Size(262, 52),
+                CorCanalEstavel,
                 new Font("Segoe UI", 8.5F, FontStyle.Bold)
             );
-            btnReverterEstavel.Click += async (s, e) => await ExecutarComTravaAsync(() => ReverterParaEstavelAsync(chamadoPeloBotaoEstavel: false));
+            btnCanalEstavel.Click += async (s, e) => await ExecutarComTravaAsync(() => SelecionarCanalAsync(paraBeta: false));
+
+            btnCanalBeta = CriarBotaoAcao(
+                "BETA\nVersão de testes",
+                new Point(280, 34),
+                new Size(262, 52),
+                CorCanalBeta,
+                new Font("Segoe UI", 8.5F, FontStyle.Bold)
+            );
+            btnCanalBeta.Click += async (s, e) => await ExecutarComTravaAsync(() => SelecionarCanalAsync(paraBeta: true));
+
+            lblBetaDica = new Label
+            {
+                Text = "",
+                ForeColor = Color.FromArgb(190, 198, 210),
+                Font = new Font("Segoe UI", 8F),
+                AutoEllipsis = true,
+                Size = new Size(532, 18),
+                Location = new Point(10, 92)
+            };
 
             painelBeta.Controls.Add(lblBetaTitulo);
-            painelBeta.Controls.Add(btnAtivarBeta);
-            painelBeta.Controls.Add(btnReverterEstavel);
+            painelBeta.Controls.Add(lblBetaAtual);
+            painelBeta.Controls.Add(btnCanalEstavel);
+            painelBeta.Controls.Add(btnCanalBeta);
+            painelBeta.Controls.Add(lblBetaDica);
 
             // Painel Exclusivo ADM (oculto por padrão)
             painelAdmin = new Panel
@@ -519,23 +716,29 @@ namespace RepoModManager
             painelAdmin.Controls.Add(btnAdminListaPublico);
             painelAdmin.Controls.Add(btnAdminPromoverBetaEstavel);
 
-            Controls.Add(painelTopo);
-            Controls.Add(painelStatus);
-            Controls.Add(lblAvisoMods);
-            Controls.Add(lblVersaoCentro);
-            Controls.Add(btnAtualizarInstalador);
-            Controls.Add(btnHabilitar);
-            Controls.Add(btnAtualizar);
-            Controls.Add(btnDesabilitarNoob);
-            Controls.Add(btnDesabilitarTodos);
-            Controls.Add(barraProgresso);
-            Controls.Add(lblLogTitulo);
-            Controls.Add(txtLog);
-            Controls.Add(btnAbrirJogo);
-            Controls.Add(btnFecharJogo);
-            Controls.Add(painelBeta);
-            Controls.Add(painelAdmin);
+            painelConteudo.Controls.Add(painelStatus);
+            painelConteudo.Controls.Add(lblAvisoMods);
+            painelConteudo.Controls.Add(lblVersaoCentro);
+            painelConteudo.Controls.Add(btnAtualizarInstalador);
+            painelConteudo.Controls.Add(btnHabilitar);
+            painelConteudo.Controls.Add(btnAtualizar);
+            painelConteudo.Controls.Add(btnDesabilitarNoob);
+            painelConteudo.Controls.Add(btnDesabilitarTodos);
+            painelConteudo.Controls.Add(painelGrafico);
+            painelConteudo.Controls.Add(painelBeta);
+            painelConteudo.Controls.Add(barraProgresso);
+            painelConteudo.Controls.Add(lblLogTitulo);
+            painelConteudo.Controls.Add(txtLog);
+            painelConteudo.Controls.Add(btnAbrirJogo);
+            painelConteudo.Controls.Add(btnFecharJogo);
+            painelConteudo.Controls.Add(painelAdmin);
 
+            // Ordem de Dock no WinForms: Fill primeiro, Top depois (assim painelTopo ocupa o topo e painelConteudo preenche o restante)
+            Controls.Add(painelConteudo);
+            Controls.Add(painelTopo);
+
+            AtualizarPainelGrafico();
+            AtualizarPainelCanal();
             AtualizarLayoutJanela();
         }
 
@@ -544,90 +747,151 @@ namespace RepoModManager
             if (IsDisposed || Disposing) return;
 
             SuspendLayout();
+            painelConteudo.SuspendLayout();
             try
             {
-                lblStatusServidor.Visible = ModoAdmin;
-                painelStatus.Height = ModoAdmin ? 106 : 84;
-
-                int y = painelStatus.Bottom + 6;
-
                 bool mostrarAvisoMods = ModsEstaoDesatualizados() && !(ModoAdmin && _ignorarUpdateMods);
                 if (mostrarAvisoMods)
                 {
                     bool ehBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
-                    lblAvisoMods.Text = ehBeta
-                        ? "MODS BETA DESATUALIZADOS! Clique em \"Ativar / Atualizar Beta\" ou \"Baixar / Atualizar\"."
-                        : "MODS DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para atualizar.";
+                    if (ehBeta)
+                    {
+                        lblAvisoMods.Text = ModoBetaOuAdmin
+                            ? "MODS BETA DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para atualizar o Beta."
+                            : "MODS BETA DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para voltar ao Estável.";
+                    }
+                    else
+                    {
+                        lblAvisoMods.Text = "MODS DESATUALIZADOS! Clique em \"Baixar / Atualizar\" para atualizar.";
+                    }
                 }
+
+                lblStatusServidor.Visible = ModoAdmin;
+                int alturaStatus = ModoAdmin ? 106 : 84;
+                painelStatus.Height = alturaStatus;
                 lblAvisoMods.Visible = mostrarAvisoMods;
-                if (mostrarAvisoMods)
-                {
-                    lblAvisoMods.Top = y;
-                    y = lblAvisoMods.Bottom + 6;
-                }
+                painelBeta.Visible = ModoBetaOuAdmin;
+                painelAdmin.Visible = ModoAdmin;
 
-                lblVersaoCentro.Top = y;
-                y = lblVersaoCentro.Bottom + 6;
+                // Calcula a altura lógica antes de posicionar para decidir se precisa de barra de rolagem vertical
+                int topoLogCalculado = 10 + alturaStatus + 6
+                    + (mostrarAvisoMods ? lblAvisoMods.Height + 6 : 0)
+                    + lblVersaoCentro.Height + 6
+                    + btnAtualizarInstalador.Height + 10
+                    + btnHabilitar.Height + 10
+                    + btnDesabilitarNoob.Height + 12
+                    + painelGrafico.Height + 10
+                    + (ModoBetaOuAdmin ? painelBeta.Height + 10 : 0)
+                    + barraProgresso.Height + 8
+                    + 20;
 
-                btnAtualizarInstalador.Top = y;
-                y = btnAtualizarInstalador.Bottom + 10;
-
-                btnHabilitar.Top = y;
-                btnAtualizar.Top = y;
-                y += btnHabilitar.Height + 10;
-
-                btnDesabilitarNoob.Top = y;
-                btnDesabilitarTodos.Top = y;
-                y += btnDesabilitarNoob.Height + 12;
-
-                barraProgresso.Top = y;
-                y += barraProgresso.Height + 8;
-
-                lblLogTitulo.Top = y;
-                y += 20;
-
-                int topoLog = y;
-                int alturaAbaixoLog = 10 + btnAbrirJogo.Height + 10;
-                if (ModoBetaOuAdmin)
-                    alturaAbaixoLog += painelBeta.Height + 8;
-                if (ModoAdmin)
-                    alturaAbaixoLog += painelAdmin.Height + 10;
+                int alturaAbaixoLog = 10 + btnAbrirJogo.Height + 10
+                    + (ModoAdmin ? painelAdmin.Height + 10 : 0);
 
                 Rectangle areaUtil = ObterAreaUtilTelaAtual();
                 int bordaVertical = IsHandleCreated ? Math.Max(0, Height - ClientSize.Height) : 39;
                 int maxClientHeight = Math.Max(420, areaUtil.Height - bordaVertical - 20);
-                int espacoDisponivelLog = maxClientHeight - topoLog - alturaAbaixoLog;
-                int alturaLogAlvo = Math.Max(AlturaLogMinima, Math.Min(AlturaLogPadrao, espacoDisponivelLog));
+                int maxConteudoHeight = Math.Max(240, maxClientHeight - painelTopo.Height);
+
+                int espacoDisponivelLog = maxConteudoHeight - topoLogCalculado - alturaAbaixoLog;
+                bool precisaScroll = espacoDisponivelLog < AlturaLogMinima;
+
+                // Se cabe sem scroll, ajusta só o log entre AlturaLogMinima e AlturaLogPadrao;
+                // se ultrapassa a tela, trava a janela em maxClientHeight e ativa barra de rolagem mantendo o log confortável.
+                int alturaLogAlvo = precisaScroll
+                    ? AlturaLogPadrao
+                    : Math.Max(AlturaLogMinima, Math.Min(AlturaLogPadrao, espacoDisponivelLog));
 
                 if (txtLog.Height != alturaLogAlvo)
                     txtLog.Height = alturaLogAlvo;
 
-                txtLog.Top = topoLog;
-                y = txtLog.Bottom + 10;
+                // Se estava com scroll e deixou de precisar, zera antes de posicionar
+                if (!precisaScroll && painelConteudo.AutoScroll)
+                {
+                    painelConteudo.AutoScrollPosition = Point.Empty;
+                    painelConteudo.AutoScroll = false;
+                    painelConteudo.AutoScrollMinSize = Size.Empty;
+                }
 
-                btnAbrirJogo.Top = y;
-                btnFecharJogo.Top = y;
-                y += btnAbrirJogo.Height + 10;
+                // Quando o scroll já está ativo, compensa AutoScrollPosition.Y para reposicionar sem piscar nem perder o scroll
+                int offsetY = (precisaScroll && painelConteudo.AutoScroll) ? painelConteudo.AutoScrollPosition.Y : 0;
 
-                painelBeta.Visible = ModoBetaOuAdmin;
+                int y = 10;
+                painelStatus.Top = y + offsetY;
+                y += alturaStatus + 6;
+
+                if (mostrarAvisoMods)
+                {
+                    lblAvisoMods.Top = y + offsetY;
+                    y += lblAvisoMods.Height + 6;
+                }
+
+                lblVersaoCentro.Top = y + offsetY;
+                y += lblVersaoCentro.Height + 6;
+
+                btnAtualizarInstalador.Top = y + offsetY;
+                y += btnAtualizarInstalador.Height + 10;
+
+                btnHabilitar.Top = y + offsetY;
+                btnAtualizar.Top = y + offsetY;
+                y += btnHabilitar.Height + 10;
+
+                btnDesabilitarNoob.Top = y + offsetY;
+                btnDesabilitarTodos.Top = y + offsetY;
+                y += btnDesabilitarNoob.Height + 12;
+
+                painelGrafico.Top = y + offsetY;
+                y += painelGrafico.Height + 10;
+
                 if (ModoBetaOuAdmin)
                 {
-                    painelBeta.Top = y;
-                    y = painelBeta.Bottom + 8;
+                    painelBeta.Top = y + offsetY;
+                    y += painelBeta.Height + 10;
                 }
 
-                painelAdmin.Visible = ModoAdmin;
+                barraProgresso.Top = y + offsetY;
+                y += barraProgresso.Height + 8;
+
+                lblLogTitulo.Top = y + offsetY;
+                y += 20;
+
+                txtLog.Top = y + offsetY;
+                y += txtLog.Height + 10;
+
+                btnAbrirJogo.Top = y + offsetY;
+                btnFecharJogo.Top = y + offsetY;
+                y += btnAbrirJogo.Height + 10;
+
                 if (ModoAdmin)
                 {
-                    painelAdmin.Top = y;
-                    y = painelAdmin.Bottom + 10;
+                    painelAdmin.Top = y + offsetY;
+                    y += painelAdmin.Height + 10;
                 }
 
-                if (ClientSize.Width != LarguraClientePadrao || ClientSize.Height != y)
-                    ClientSize = new Size(LarguraClientePadrao, y);
+                int alturaConteudoTotal = y;
+                int alturaJanelaAlvo = precisaScroll
+                    ? maxClientHeight
+                    : Math.Min(maxClientHeight, painelTopo.Height + alturaConteudoTotal);
+                int larguraJanelaAlvo = precisaScroll
+                    ? LarguraClientePadrao + SystemInformation.VerticalScrollBarWidth
+                    : LarguraClientePadrao;
+
+                if (ClientSize.Width != larguraJanelaAlvo || ClientSize.Height != alturaJanelaAlvo)
+                    ClientSize = new Size(larguraJanelaAlvo, alturaJanelaAlvo);
+
+                if (precisaScroll)
+                {
+                    painelConteudo.HorizontalScroll.Enabled = false;
+                    painelConteudo.HorizontalScroll.Visible = false;
+                    if (painelConteudo.AutoScrollMinSize.Height != alturaConteudoTotal || painelConteudo.AutoScrollMinSize.Width != 0)
+                        painelConteudo.AutoScrollMinSize = new Size(0, alturaConteudoTotal);
+                    if (!painelConteudo.AutoScroll)
+                        painelConteudo.AutoScroll = true;
+                }
             }
             finally
             {
+                painelConteudo.ResumeLayout(true);
                 ResumeLayout(true);
             }
 
@@ -715,8 +979,6 @@ namespace RepoModManager
                 btnHabilitar.Text = "Habilitar ModPack (ADM)\nAtiva todos (até privados) e atualiza";
                 btnAtualizar.Text = "Baixar / Atualizar (ADM)\nPreserva configs e mods extras";
                 btnDesabilitarNoob.Text = "Desabilitar só ModPack (Público)\nMantém só mods de Publico.txt";
-                btnAtivarBeta.Text = "Ativar / Atualizar Beta (ADM)\nBaixa do GitHub preservando configs";
-                lblBetaTitulo.Text = "CANAL BETA (ADM) — GitHub (repo_mods_git_beta)";
             }
             else if (acesso == TipoAcesso.Beta)
             {
@@ -731,8 +993,6 @@ namespace RepoModManager
                 btnHabilitar.Text = "Habilitar ModPack\nAtiva e atualiza os mods";
                 btnAtualizar.Text = "Baixar / Atualizar (mods)\nVerifica mudanças no pacote";
                 btnDesabilitarNoob.Text = "Desabilitar só ModPack\nDeixa seus mods pessoais ativos";
-                btnAtivarBeta.Text = "Ativar / Atualizar Beta\nUsa o repositório repo_mods_git_beta";
-                lblBetaTitulo.Text = "CANAL BETA (TESTE) — GitHub (repo_mods_git_beta)";
             }
             else
             {
@@ -749,6 +1009,7 @@ namespace RepoModManager
                 btnDesabilitarNoob.Text = "Desabilitar só ModPack\nDeixa seus mods pessoais ativos";
             }
 
+            _assinaturaCanal = null;
             AtualizarPainelStatus();
             AtualizarLayoutJanela();
             DefinirControlesAtivos(!_ocupado);
@@ -763,7 +1024,7 @@ namespace RepoModManager
                 string perfil = ModoAdmin ? "Administrador (ADM)" : "Beta Tester";
                 bool betaAtivo = GameStorageService.CanalAtualEhBeta(_pastaJogo);
                 string avisoExtra = betaAtivo
-                    ? "\n\nObservação: o canal BETA continuará ativo na pasta do jogo até você reverter para Estável."
+                    ? "\n\nObservação: o canal BETA continuará ativo na pasta do jogo até você clicar em 'Baixar / Atualizar' (ou fazer login novamente e trocar para Estável)."
                     : "";
 
                 var resp = MessageBox.Show(
@@ -1183,30 +1444,42 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // AÇÕES DO CANAL BETA (ATIVAR / ATUALIZAR BETA E REVERTER PARA ESTÁVEL)
+        // AÇÕES DO CANAL DO MODPACK (SELETOR ESTÁVEL <-> BETA)
         // ============================================================
-        private async Task AtivarOuAtualizarBetaAsync()
+        private async Task SelecionarCanalAsync(bool paraBeta)
+        {
+            if (!ModoBetaOuAdmin) return;
+
+            if (!string.IsNullOrEmpty(_pastaJogo))
+            {
+                bool jaEstaNoBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
+                if (jaEstaNoBeta == paraBeta)
+                {
+                    string nomeCanal = paraBeta ? "BETA" : "ESTÁVEL";
+                    Log("CANAL", "O canal " + nomeCanal + " já está ativo. Para verificar atualizações, clique em 'Baixar / Atualizar'.", Color.Silver);
+                    return;
+                }
+            }
+
+            if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: true)) return;
+
+            if (paraBeta)
+                await AtivarCanalBetaAsync();
+            else
+                await ReverterParaEstavelAsync(chamadoPeloBotaoEstavel: false);
+
+            _assinaturaCanal = null;
+            _assinaturaGrafico = null;
+            AtualizarPainelCanal(forcar: true);
+            AtualizarPainelGrafico(forcar: true);
+        }
+
+        private async Task AtivarCanalBetaAsync()
         {
             if (!ModoBetaOuAdmin) return;
             if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: true)) return;
 
-            bool jaEstaNoBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
-
-            if (jaEstaNoBeta)
-            {
-                Log("BETA", "--- ATUALIZAR CANAL BETA ---", Color.Plum);
-                if (ModoAdmin)
-                {
-                    await AtualizarModoAdminAsync(paraBeta: true, origemHabilitar: false);
-                }
-                else
-                {
-                    await VerificarEAtualizarCanalComumAsync(paraBeta: true);
-                }
-                return;
-            }
-
-            Log("BETA", "--- ATIVAR CANAL BETA (TESTE) ---", Color.Plum);
+            Log("BETA", "--- TROCAR CANAL: ESTÁVEL -> BETA (TESTE) ---", Color.Plum);
 
             // Consulta a origem Beta ANTES de mexer nas pastas do Estável para evitar perda se estiver sem internet
             var fonteBeta = await ObterFonteModpackAsync(paraBeta: true);
@@ -1933,6 +2206,10 @@ namespace RepoModManager
                 AtualizarLayoutJanela(centralizarNaTela: true);
                 Log("BETA", "Sessão de Beta Tester restaurada automaticamente.", Color.Plum);
             }
+            else
+            {
+                AtualizarLayoutJanela(centralizarNaTela: true);
+            }
 
             string exePath = Application.ExecutablePath;
             _ = Task.Run(() => GameStorageService.LimparExecutaveisAntigos(_argsInicio, exePath));
@@ -2464,28 +2741,29 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // AÇÃO 2: BAIXAR / ATUALIZAR ESTÁVEL (TROCA DO BETA AUTOMATICAMENTE)
+        // AÇÃO 2: BAIXAR / ATUALIZAR (ATUALIZA O CANAL SELECIONADO: ESTÁVEL OU BETA)
         // ============================================================
         private async Task VerificarEAtualizarAsync()
         {
             if (!ValidarAmbienteAntesDeAlterar()) return;
 
-            // O botão comum "Baixar / Atualizar" sempre aponta para a versão ESTÁVEL:
-            // se estiver no Beta, troca automaticamente para o Estável preservando o backup do Beta.
-            if (GameStorageService.CanalAtualEhBeta(_pastaJogo))
+            bool canalBeta = GameStorageService.CanalAtualEhBeta(_pastaJogo);
+
+            // Se estiver sem login Beta/ADM mas a pasta ainda estiver no Beta, volta com segurança para o Estável
+            if (canalBeta && !ModoBetaOuAdmin)
             {
-                Log("INFO", "Você está no canal BETA. Trocando automaticamente para a versão Estável...", Color.Gold);
+                Log("INFO", "Canal BETA ativo sem sessão Beta/ADM. Trocando automaticamente para a versão Estável...", Color.Gold);
                 await ReverterParaEstavelAsync(chamadoPeloBotaoEstavel: true);
                 return;
             }
 
             if (ModoAdmin)
             {
-                await AtualizarModoAdminAsync(paraBeta: false, origemHabilitar: false);
+                await AtualizarModoAdminAsync(paraBeta: canalBeta, origemHabilitar: false);
                 return;
             }
 
-            await VerificarEAtualizarCanalComumAsync(paraBeta: false);
+            await VerificarEAtualizarCanalComumAsync(paraBeta: canalBeta);
         }
 
         private async Task VerificarEAtualizarCanalComumAsync(bool paraBeta)
@@ -2575,6 +2853,9 @@ namespace RepoModManager
             bool guardadoNaGaveta = GameStorageService.GavetaTemNossoModpack(Path.Combine(_pastaJogo, AppConfig.PastaNossoOff));
             var manifestoLocal = SyncConfigService.LerManifestoLocal(_pastaJogo);
 
+            // Guarda o modo gráfico escolhido: uma reinstalação completa recria BepInEx e devolveria tudo para "Original"
+            ModoGrafico modoGraficoAntes = GraficoService.ObterModo(_pastaJogo);
+
             bool podeFazerIncremental = !forcarReinstalacaoLimpa &&
                                         (ativoNaRaiz || guardadoNaGaveta) &&
                                         manifestoLocal.Count > 0;
@@ -2617,6 +2898,16 @@ namespace RepoModManager
             }
             finally
             {
+                if ((modoGraficoAntes == ModoGrafico.Desempenho || modoGraficoAntes == ModoGrafico.Qualidade) &&
+                    GraficoService.ObterModo(_pastaJogo) != modoGraficoAntes)
+                {
+                    ResultadoGrafico reaplicado = await Task.Run(() => GraficoService.Aplicar(_pastaJogo, modoGraficoAntes, null));
+                    if (reaplicado.Sucesso)
+                        Log("GRÁFICO", "Modo gráfico " + GraficoService.RotuloModo(modoGraficoAntes) + " reaplicado após a atualização.", Color.Orange);
+                    else
+                        Log("AVISO", "Não foi possível reaplicar o modo gráfico " + GraficoService.RotuloModo(modoGraficoAntes) + ": " + reaplicado.Erro, Color.Gold);
+                }
+
                 await RecalcularDivergenciasDiscoAsync();
                 AtualizarPainelStatus();
             }
@@ -3254,6 +3545,8 @@ namespace RepoModManager
                 lblStatusVersao.Text = "Modpack: Aguardando pasta do jogo";
                 lblStatusBackup.Text = "Mods Pessoais: -";
                 lblStatusServidor.Text = "Servidor (ADM): -";
+                AtualizarPainelGrafico();
+                AtualizarPainelCanal();
                 AtualizarLayoutJanela();
                 return;
             }
@@ -3273,8 +3566,14 @@ namespace RepoModManager
             if (ModoAdmin)
             {
                 btnAtualizar.Text = canalBeta
-                    ? "Baixar / Atualizar Estável (ADM)\nVolta p/ Estável preservando configs"
+                    ? "Baixar / Atualizar [BETA - ADM]\nAtualiza o Beta preservando configs"
                     : "Baixar / Atualizar (ADM)\nPreserva configs e mods extras";
+            }
+            else if (ModoBetaOuAdmin)
+            {
+                btnAtualizar.Text = canalBeta
+                    ? "Baixar / Atualizar [BETA]\nVerifica mudanças no pacote Beta"
+                    : "Baixar / Atualizar (mods)\nVerifica mudanças no pacote";
             }
             else
             {
@@ -3349,7 +3648,9 @@ namespace RepoModManager
             }
 
             if (canalBeta && temBackupEstavel)
-                lblStatusBackup.Text = "Backup Estável: Salvo localmente (clique em 'Reverter para Estável' para restaurar)";
+                lblStatusBackup.Text = ModoBetaOuAdmin
+                    ? "Backup Estável: Salvo localmente (escolha 'ESTÁVEL' no seletor de canal para restaurar)"
+                    : "Backup Estável: Salvo localmente (clique em 'Baixar / Atualizar' para restaurar)";
             else if (temBackupAmigo)
                 lblStatusBackup.Text = "Mods Pessoais: Guardados no backup (voltam ao clicar em 'Desabilitar só ModPack')";
             else if (raizTemAmigo)
@@ -3372,6 +3673,8 @@ namespace RepoModManager
                 }
             }
 
+            AtualizarPainelGrafico();
+            AtualizarPainelCanal();
             AtualizarLayoutJanela();
         }
 
@@ -3482,6 +3785,9 @@ namespace RepoModManager
 
             btnFecharJogo.Text = abertoAgora ? "Fechar R.E.P.O. (Aberto)" : "Fechar R.E.P.O.";
             AplicarEstadoBotao(btnFecharJogo, baseLiberada && abertoAgora);
+
+            AtualizarPainelGrafico();
+            AtualizarPainelCanal();
         }
 
         private void DefinirControlesAtivos(bool ativo)
@@ -3506,10 +3812,6 @@ namespace RepoModManager
             AplicarEstadoBotao(btnAtualizarInstalador, ativo);
             AplicarEstadoBotao(btnAcesso, ativo);
 
-            // Controles do painel Beta (Beta e ADM)
-            AplicarEstadoBotao(btnAtivarBeta, liberarModBotoes && ModoBetaOuAdmin);
-            AplicarEstadoBotao(btnReverterEstavel, liberarModBotoes && ModoBetaOuAdmin);
-
             // Controles do painel ADM (caixinhas ficam sempre clicáveis quando ocioso para permitir liberar a trava)
             AplicarEstadoBotao(btnAdminCarimbarSync, liberarModBotoes && ModoAdmin);
             AplicarEstadoBotao(btnAdminWhitelist, ativo && ModoAdmin);
@@ -3517,6 +3819,208 @@ namespace RepoModManager
             AplicarEstadoBotao(btnAdminPromoverBetaEstavel, ativo && ModoAdmin);
             chkIgnorarUpdateLauncher.Enabled = ativo && ModoAdmin;
             chkIgnorarUpdateMods.Enabled = ativo && ModoAdmin;
+
+            AtualizarPainelGrafico(forcar: true);
+            AtualizarPainelCanal(forcar: true);
+        }
+
+        // ============================================================
+        // MODO GRÁFICO (DESEMPENHO / ORIGINAL / QUALIDADE)
+        // BepInEx\grafico\<Perfil>  <->  BepInEx\plugins\<Perfil>
+        // ============================================================
+        private async Task AplicarModoGraficoAsync(ModoGrafico alvo)
+        {
+            ModoGrafico atual = GraficoService.ObterModo(_pastaJogo);
+            if (atual == alvo)
+            {
+                Log("GRÁFICO", "O modo " + GraficoService.RotuloModo(alvo) + " já está ativo. Nada a fazer.", Color.Silver);
+                return;
+            }
+
+            if (!ValidarAmbienteAntesDeAlterar(exigirJogoFechado: true)) return;
+
+            Log("GRÁFICO", "--- TROCAR MODO GRÁFICO: " + GraficoService.RotuloModo(atual) + " -> " + GraficoService.RotuloModo(alvo) + " ---", Color.Orange);
+            DefinirProgresso(0, ProgressBarStyle.Marquee);
+
+            ResultadoGrafico resultado = await Task.Run(() =>
+                GraficoService.Aplicar(_pastaJogo, alvo, msg => LogSeguro("GRÁFICO", msg, Color.Silver)));
+
+            DefinirProgresso(resultado.Sucesso ? 100 : 0, ProgressBarStyle.Continuous);
+
+            if (resultado.Sucesso)
+            {
+                Log("OK", "Modo gráfico agora: " + GraficoService.RotuloModo(resultado.ModoFinal) + ".", Color.LightGreen);
+            }
+            else
+            {
+                Log("ERRO", "Não foi possível aplicar o modo " + GraficoService.RotuloModo(alvo) + ": " + resultado.Erro, Color.Salmon);
+                Log("INFO", "Modo gráfico atual no disco: " + GraficoService.RotuloModo(resultado.ModoFinal) + ".", Color.Silver);
+            }
+
+            _assinaturaGrafico = null;
+            AtualizarPainelGrafico(forcar: true);
+        }
+
+        // Relê o disco e atualiza selo, textos e botões. Só mexe na tela quando algo mudou (sem piscar).
+        private void AtualizarPainelGrafico(bool forcar = false)
+        {
+            if (IsDisposed || Disposing || painelGrafico == null) return;
+            if (InvokeRequired)
+            {
+                Invoke(new Action(() => AtualizarPainelGrafico(forcar)));
+                return;
+            }
+
+            bool pastaOk = !string.IsNullOrEmpty(_pastaJogo);
+            bool pluginsOk = pastaOk && GraficoService.PastaPluginsExiste(_pastaJogo);
+            ModoGrafico modo = pluginsOk ? GraficoService.ObterModo(_pastaJogo) : ModoGrafico.Original;
+            bool dispDesempenho = pluginsOk && GraficoService.PerfilDisponivel(_pastaJogo, GraficoService.PerfilDesempenho);
+            bool dispQualidade = pluginsOk && GraficoService.PerfilDisponivel(_pastaJogo, GraficoService.PerfilQualidade);
+
+            bool instaladorLiberado = !_instaladorDesatualizado || PodeIgnorarTravaInstalador();
+            bool jogoTravando = _jogoAberto || JogoEstaAbrindo();
+            bool livre = !_ocupado && instaladorLiberado && !jogoTravando && pluginsOk;
+
+            string assinatura = string.Join("|", pastaOk, pluginsOk, modo, dispDesempenho, dispQualidade, livre, jogoTravando, _ocupado);
+            if (!forcar && assinatura == _assinaturaGrafico)
+                return;
+            _assinaturaGrafico = assinatura;
+
+            // Selo "MODO ATUAL"
+            string rotuloAtual;
+            Color corAtual;
+            if (!pastaOk)
+            {
+                rotuloAtual = "MODO ATUAL: PASTA NÃO SELECIONADA";
+                corAtual = CorBotaoDesabilitado;
+            }
+            else if (!pluginsOk)
+            {
+                rotuloAtual = "MODO ATUAL: ORIGINAL (sem mods)";
+                corAtual = CorGraficoOriginal;
+            }
+            else
+            {
+                rotuloAtual = "MODO ATUAL: " + GraficoService.RotuloModo(modo);
+                corAtual = modo == ModoGrafico.Desempenho ? CorGraficoDesempenho
+                         : modo == ModoGrafico.Qualidade ? CorGraficoQualidade
+                         : modo == ModoGrafico.Misto ? CorGraficoErro
+                         : CorGraficoOriginal;
+            }
+            lblGraficoAtual.Text = rotuloAtual;
+            lblGraficoAtual.BackColor = corAtual;
+
+            // Botões: o ativo ganha borda dourada e a marca "ATIVO"
+            AplicarVisualBotaoGrafico(btnGraficoDesempenho, "DESEMPENHO", "Mais FPS, visual leve",
+                modo == ModoGrafico.Desempenho || modo == ModoGrafico.Misto, livre && dispDesempenho, dispDesempenho || !pluginsOk);
+            AplicarVisualBotaoGrafico(btnGraficoOriginal, "ORIGINAL", "Visual padrão do jogo",
+                modo == ModoGrafico.Original, livre, true);
+            AplicarVisualBotaoGrafico(btnGraficoQualidade, "QUALIDADE", "Visual mais bonito",
+                modo == ModoGrafico.Qualidade || modo == ModoGrafico.Misto, livre && dispQualidade, dispQualidade || !pluginsOk);
+
+            // Dica / explicação sempre clara embaixo
+            string dica;
+            if (!pastaOk)
+                dica = "Selecione a pasta do jogo para escolher o modo gráfico.";
+            else if (!pluginsOk)
+                dica = "ModPack não está ativo. Clique em 'Habilitar ModPack' para liberar o modo gráfico.";
+            else if (jogoTravando)
+                dica = "Feche o R.E.P.O. para trocar o modo gráfico.";
+            else if (modo == ModoGrafico.Misto)
+                dica = "ATENÇÃO: Desempenho e Qualidade estão juntos em plugins. Clique em um modo para corrigir.";
+            else if (!dispDesempenho && !dispQualidade)
+                dica = "Pastas BepInEx\\grafico\\Desempenho e \\Qualidade não encontradas. Clique em 'Baixar / Atualizar'.";
+            else if (modo == ModoGrafico.Desempenho)
+                dica = "Em uso: BepInEx\\plugins\\Desempenho  |  Qualidade guardada em BepInEx\\grafico";
+            else if (modo == ModoGrafico.Qualidade)
+                dica = "Em uso: BepInEx\\plugins\\Qualidade  |  Desempenho guardada em BepInEx\\grafico";
+            else
+                dica = "Jogo com visual original. Desempenho e Qualidade guardados em BepInEx\\grafico.";
+            lblGraficoDica.Text = dica;
+            lblGraficoDica.ForeColor = modo == ModoGrafico.Misto ? Color.FromArgb(255, 150, 140) : Color.FromArgb(190, 198, 210);
+        }
+
+        // Relê o disco e atualiza selo, textos e botões do painel de Canal (Estável / Beta).
+        private void AtualizarPainelCanal(bool forcar = false)
+        {
+            if (IsDisposed || Disposing || painelBeta == null) return;
+            if (InvokeRequired)
+            {
+                Invoke(new Action(() => AtualizarPainelCanal(forcar)));
+                return;
+            }
+
+            if (!ModoBetaOuAdmin)
+            {
+                _assinaturaCanal = null;
+                return;
+            }
+
+            bool pastaOk = !string.IsNullOrEmpty(_pastaJogo);
+            bool canalBeta = pastaOk && GameStorageService.CanalAtualEhBeta(_pastaJogo);
+            bool temBackupEstavel = pastaOk && GameStorageService.TemBackupEstavel(_pastaJogo);
+            bool temBackupBeta = pastaOk && GameStorageService.TemBackupBeta(_pastaJogo);
+
+            bool instaladorLiberado = !_instaladorDesatualizado || PodeIgnorarTravaInstalador();
+            bool jogoTravando = _jogoAberto || JogoEstaAbrindo();
+            bool livre = !_ocupado && instaladorLiberado && !jogoTravando && pastaOk;
+
+            string assinatura = string.Join("|", pastaOk, canalBeta, temBackupEstavel, temBackupBeta, livre, jogoTravando, _ocupado, ModoAdmin);
+            if (!forcar && assinatura == _assinaturaCanal)
+                return;
+            _assinaturaCanal = assinatura;
+
+            lblBetaTitulo.Text = ModoAdmin ? "CANAL DO MODPACK (ADM)" : "CANAL DO MODPACK";
+
+            if (!pastaOk)
+            {
+                lblBetaAtual.Text = "CANAL ATUAL: SEM PASTA";
+                lblBetaAtual.BackColor = CorBotaoDesabilitado;
+            }
+            else if (canalBeta)
+            {
+                lblBetaAtual.Text = "CANAL ATUAL: BETA";
+                lblBetaAtual.BackColor = CorCanalBeta;
+            }
+            else
+            {
+                lblBetaAtual.Text = "CANAL ATUAL: ESTÁVEL";
+                lblBetaAtual.BackColor = CorCanalEstavel;
+            }
+
+            AplicarVisualBotaoGrafico(btnCanalEstavel, "ESTÁVEL", "Versão oficial do grupo",
+                pastaOk && !canalBeta, livre, true);
+            AplicarVisualBotaoGrafico(btnCanalBeta, "BETA", "Versão de testes",
+                pastaOk && canalBeta, livre, true);
+
+            string dica;
+            if (!pastaOk)
+                dica = "Selecione a pasta do jogo para escolher entre Estável e Beta.";
+            else if (jogoTravando)
+                dica = "Feche o R.E.P.O. para trocar o canal do ModPack.";
+            else if (canalBeta)
+                dica = temBackupEstavel
+                    ? "Em uso: repo_mods_git_beta  |  Backup Estável pronto p/ retorno rápido"
+                    : "Em uso: repo_mods_git_beta  |  Use 'Baixar / Atualizar' para atualizar o Beta";
+            else
+                dica = temBackupBeta
+                    ? "Em uso: repo_mods (Estável)  |  Backup Beta salvo p/ retorno rápido"
+                    : "Em uso: repo_mods (Estável)  |  Clique em BETA para testar novidades";
+
+            lblBetaDica.Text = dica;
+        }
+
+        private void AplicarVisualBotaoGrafico(Button btn, string nome, string descricao, bool ativo, bool habilitado, bool disponivel)
+        {
+            btn.Text = ativo
+                ? "● " + nome + " (ATIVO)\n" + descricao
+                : nome + "\n" + (disponivel ? descricao : "(Em trabalho)");
+
+            btn.FlatAppearance.BorderSize = ativo ? 3 : 0;
+            btn.FlatAppearance.BorderColor = Color.Gold;
+
+            // O botão ativo mantém a cor viva quando ocioso; durante operação bloqueia junto com o restante
+            AplicarEstadoBotao(btn, habilitado || (ativo && !_ocupado));
         }
 
         private void AplicarEstadoBotao(Button btn, bool habilitado)

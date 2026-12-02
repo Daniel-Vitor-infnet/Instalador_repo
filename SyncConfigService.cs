@@ -103,7 +103,7 @@ namespace RepoModManager
 
         public static string CombinarCaminhoRelativo(string baseDir, string caminhoRelativoComBarras)
         {
-            return Path.Combine(baseDir, caminhoRelativoComBarras.Replace('/', Path.DirectorySeparatorChar));
+            return GraficoService.CombinarCaminhoRelativoComModoGrafico(baseDir, caminhoRelativoComBarras);
         }
 
         public static bool DeveIgnorarNoModpack(string caminhoRelativo)
@@ -498,12 +498,22 @@ namespace RepoModManager
 
             try
             {
+                string repoEsperado = GameStorageService.CanalAtualEhBeta(pastaJogo)
+                    ? AppConfig.GitHubRepoBeta
+                    : AppConfig.GitHubRepo;
+
                 bool commitBate = false;
+                bool repoBate = false;
                 bool temAssinatura = false;
 
                 foreach (string linha in File.ReadAllLines(caminho, Encoding.UTF8))
                 {
-                    if (linha.StartsWith("CommitSha=", StringComparison.Ordinal))
+                    if (linha.StartsWith("Repo=", StringComparison.Ordinal))
+                    {
+                        string salvoRepo = linha.Substring("Repo=".Length).Trim();
+                        repoBate = string.Equals(salvoRepo, repoEsperado, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (linha.StartsWith("CommitSha=", StringComparison.Ordinal))
                     {
                         string salvo = linha.Substring("CommitSha=".Length).Trim();
                         commitBate = string.Equals(salvo, commitSha, StringComparison.OrdinalIgnoreCase);
@@ -514,7 +524,7 @@ namespace RepoModManager
                     }
                 }
 
-                return commitBate && temAssinatura;
+                return commitBate && repoBate && temAssinatura;
             }
             catch
             {
@@ -916,14 +926,20 @@ namespace RepoModManager
                 packHash = BitConverter.ToString(hashBytes, 0, 8).Replace("-", "").ToLowerInvariant();
             }
 
+            string repoAtivo = GameStorageService.CanalAtualEhBeta(pastaJogo)
+                ? AppConfig.GitHubRepoBeta
+                : AppConfig.GitHubRepo;
+
             var linhasPayload = new List<string>
             {
                 "Format=1",
+                "Repo=" + repoAtivo,
                 "PackHash=" + packHash,
                 "PackTimestampUtc=" + timestampUtc.ToString(CultureInfo.InvariantCulture),
                 "CommitSha=" + (commitSha ?? "")
             };
 
+            string prefixoGrafico = AppConfig.PastaBepInEx + "/" + GraficoService.PastaGrafico + "/";
             int qtdDlls = 0;
             foreach (var par in entradasOrdenadas)
             {
@@ -932,6 +948,19 @@ namespace RepoModManager
                 {
                     linhasPayload.Add("Dll=" + par.Value + "|" + par.Key);
                     qtdDlls++;
+                }
+                else if (par.Key.StartsWith(prefixoGrafico, StringComparison.OrdinalIgnoreCase) &&
+                         par.Key.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    string restoGrafico = par.Key.Substring(prefixoGrafico.Length);
+                    foreach (string perfil in GraficoService.Perfis)
+                    {
+                        if (restoGrafico.StartsWith(perfil + "/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            linhasPayload.Add("OptionalDll=" + par.Value + "|" + AppConfig.PastaBepInEx + "/plugins/" + restoGrafico);
+                            break;
+                        }
+                    }
                 }
             }
 
