@@ -1,0 +1,2500 @@
+﻿            {
+                if (!manifestoLocal.TryGetValue(par.Key, out string shaLocal))
+                    return false;
+                if (!string.Equals(shaLocal, par.Value, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            return true;
+        }
+
+        public static int ContarTotalMudancas(Dictionary<string, string> local, Dictionary<string, string> remoto)
+        {
+            int total = 0;
+            foreach (var par in remoto)
+            {
+                if (!local.TryGetValue(par.Key, out string sha) ||
+                    !string.Equals(sha, par.Value, StringComparison.OrdinalIgnoreCase))
+                    total++;
+            }
+            foreach (var par in local)
+            {
+                if (!remoto.ContainsKey(par.Key))
+                    total++;
+            }
+            return total;
+        }
+
+        // Compara os arquivos reais no disco (SHA-1 Git blob) contra o repositÃ³rio alvo.
+        // Detecta qualquer DLL/asset oficial numa versÃ£o diferente (inclusive na frente por engano) ou ausente.
+        // Retorna -1 se o modpack ainda nÃ£o estiver instalado na raiz nem na gaveta OFF.
+        public static int ContarDivergenciasNoDisco(
+            string pastaJogo,
+            Dictionary<string, string> arquivosAlvo,
+            Dictionary<string, string> manifestoLocal,
+            bool modoAdmin)
+        {
+            if (string.IsNullOrEmpty(pastaJogo) || arquivosAlvo == null || arquivosAlvo.Count == 0)
+                return -1;
+
+            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
+            string pastaBase = null;
+
+            bool raizAtiva = GameStorageService.RaizTemNossoModpackIntegro(pastaJogo) ||
+                             (modoAdmin &&
+                              Directory.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx)) &&
+                              !GameStorageService.RaizEhApenasBaseVazia(pastaJogo) &&
+                              !GameStorageService.RaizTemApenasPastaAdmin(pastaJogo));
+
+            if (raizAtiva)
+                pastaBase = pastaJogo;
+            else if (GameStorageService.GavetaTemNossoModpack(gavetaOff))
+                pastaBase = gavetaOff;
+            else
+                return -1;
+
+            int divergencias = 0;
+
+            foreach (var par in arquivosAlvo)
+            {
+                string rel = par.Key;
+                string shaAlvo = par.Value;
+
+                if (EhItemPastaConfig(rel))
+                {
+                    string caminhoCfg = CombinarCaminhoRelativo(pastaBase, rel);
+                    if (!File.Exists(caminhoCfg))
+                    {
+                        divergencias++;
+                        continue;
+                    }
+
+                    if (!modoAdmin)
+                    {
+                        if (manifestoLocal == null ||
+                            !manifestoLocal.TryGetValue(rel, out string shaLocal) ||
+                            !string.Equals(shaLocal, shaAlvo, StringComparison.OrdinalIgnoreCase))
+                        {
+                            divergencias++;
+                        }
+                    }
+                    continue;
+                }
+
+                string caminhoDisco = modoAdmin
+                    ? ResolverCaminhoAdminNoDisco(pastaBase, rel, out _)
+                    : CombinarCaminhoRelativo(pastaBase, rel);
+
+                if (!File.Exists(caminhoDisco))
+                {
+                    divergencias++;
+                    continue;
+                }
+
+                string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
+                if (!string.Equals(shaDisco, shaAlvo, StringComparison.OrdinalIgnoreCase))
+                    divergencias++;
+            }
+
+            if (manifestoLocal != null)
+            {
+                foreach (var par in manifestoLocal)
+                {
+                    if (arquivosAlvo.ContainsKey(par.Key))
+                        continue;
+
+                    if (modoAdmin && EhItemPastaConfig(par.Key))
+                        continue;
+
+                    string caminhoObsoleto = modoAdmin
+                        ? ResolverCaminhoAdminNoDisco(pastaBase, par.Key, out _)
+                        : CombinarCaminhoRelativo(pastaBase, par.Key);
+
+                    if (File.Exists(caminhoObsoleto))
+                        divergencias++;
+                }
+            }
+
+            return divergencias;
+        }
+
+        // ============================================================
+        // CONTRATO ASSINADO PARA O CHECKLIB (BepInEx\cache\net_sync.dat)
+        // ============================================================
+        public static void GarantirArquivoSyncAtualizado(string pastaJogo, InfoCommitRemoto ultimoCommitRemoto)
+        {
+            if (string.IsNullOrEmpty(pastaJogo) || !GameStorageService.RaizTemNossoModpackIntegro(pastaJogo))
+                return;
+
+            var manifesto = LerManifestoLocal(pastaJogo);
+            if (manifesto.Count == 0)
+                return;
+
+            var logLocal = LerLogLocal(pastaJogo);
+            string commitSha = logLocal.CommitSha;
+            long timestampUtc = logLocal.CommitTimestampUtc;
+
+            if (timestampUtc <= 0 &&
+                ultimoCommitRemoto != null &&
+                ultimoCommitRemoto.Sucesso &&
+                string.Equals(commitSha, ultimoCommitRemoto.CommitSha, StringComparison.OrdinalIgnoreCase))
+            {
+                timestampUtc = ultimoCommitRemoto.DataLocal.ToUniversalTime().ToUnixTimeSeconds();
+                SalvarMarcadorELog(pastaJogo, ultimoCommitRemoto);
+            }
+
+            if (string.IsNullOrEmpty(commitSha))
+                commitSha = "local";
+
+            GerarArquivoSyncAssinado(pastaJogo, commitSha, timestampUtc, manifesto);
+        }
+
+        public static ResumoSyncAssinado GerarArquivoSyncAssinado(
+            string pastaJogo,
+            string commitSha,
+            long timestampUtc,
+            Dictionary<string, string> manifesto)
+        {
+            var resumo = new ResumoSyncAssinado();
+            if (string.IsNullOrEmpty(pastaJogo) || manifesto == null || manifesto.Count == 0)
+                return resumo;
+
+            var entradasOrdenadas = manifesto
+                .Select(kv => new KeyValuePair<string, string>(
+                    kv.Key.Replace('\\', '/').Trim(),
+                    kv.Value.Trim().ToLowerInvariant()))
+                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var sbHash = new StringBuilder();
+            foreach (var par in entradasOrdenadas)
+            {
+                sbHash.Append(par.Value);
+                sbHash.Append('|');
+                sbHash.Append(par.Key.ToLowerInvariant());
+                sbHash.Append('\n');
+            }
+
+            string packHash;
+            using (var sha256 = SHA256.Create())
+            {
+                byte[] hashBytes = sha256.ComputeHash(AppConfig.Utf8SemBom.GetBytes(sbHash.ToString()));
+                packHash = BitConverter.ToString(hashBytes, 0, 8).Replace("-", "").ToLowerInvariant();
+            }
+
+            string repoAtivo = GameStorageService.CanalAtualEhBeta(pastaJogo)
+                ? AppConfig.GitHubRepoBeta
+                : AppConfig.GitHubRepo;
+
+            var linhasPayload = new List<string>
+            {
+                "Format=1",
+                "Repo=" + repoAtivo,
+                "PackHash=" + packHash,
+                "PackTimestampUtc=" + timestampUtc.ToString(CultureInfo.InvariantCulture),
+                "CommitSha=" + (commitSha ?? "")
+            };
+
+            string prefixoGrafico = AppConfig.PastaBepInEx + "/" + GraficoService.PastaGrafico + "/";
+            int qtdDlls = 0;
+            foreach (var par in entradasOrdenadas)
+            {
+                if (par.Key.StartsWith(AppConfig.PastaBepInEx + "/plugins/", StringComparison.OrdinalIgnoreCase) &&
+                    par.Key.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    linhasPayload.Add("Dll=" + par.Value + "|" + par.Key);
+                    qtdDlls++;
+                }
+                else if (par.Key.StartsWith(prefixoGrafico, StringComparison.OrdinalIgnoreCase) &&
+                         par.Key.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    string restoGrafico = par.Key.Substring(prefixoGrafico.Length);
+                    foreach (string perfil in GraficoService.Perfis)
+                    {
+                        if (restoGrafico.StartsWith(perfil + "/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            linhasPayload.Add("OptionalDll=" + par.Value + "|" + AppConfig.PastaBepInEx + "/plugins/" + restoGrafico);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            string payload = string.Join("\n", linhasPayload);
+            string assinatura = CalcularHmacSha256Hex(payload, AppConfig.ChaveAssinaturaSync);
+
+            string caminhoDestino = CaminhoSyncAssinado(pastaJogo);
+            string dir = Path.GetDirectoryName(caminhoDestino);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            GameStorageService.EscreverTextoSeguro(caminhoDestino, payload + "\nSig=" + assinatura + "\n");
+
+            resumo.Gerado = true;
+            resumo.CaminhoArquivo = caminhoDestino;
+            resumo.PackHash = packHash;
+            resumo.PackTimestampUtc = timestampUtc;
+            resumo.QuantidadeDlls = qtdDlls;
+            return resumo;
+        }
+
+        public static void RegistrarConfigBaseSeIgualAoRemoto(string pastaJogo, string caminhoRelativo, string caminhoDisco)
+        {
+            if (!EhArquivoConfigBepInEx(caminhoRelativo) || !File.Exists(caminhoDisco))
+                return;
+
+            string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
+            string dirBase = Path.GetDirectoryName(caminhoBase);
+            if (!string.IsNullOrEmpty(dirBase))
+                Directory.CreateDirectory(dirBase);
+
+            File.Copy(caminhoDisco, caminhoBase, true);
+        }
+
+        public static void GarantirConfigBaseSeAusenteEIgual(string pastaJogo, string caminhoRelativo, string shaRemoto)
+        {
+            if (!EhArquivoConfigBepInEx(caminhoRelativo))
+                return;
+
+            string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
+            if (File.Exists(caminhoBase))
+                return;
+
+            string caminhoDisco = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
+            if (!File.Exists(caminhoDisco))
+                return;
+
+            string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
+            if (string.Equals(shaDisco, shaRemoto, StringComparison.OrdinalIgnoreCase))
+                RegistrarConfigBaseSeIgualAoRemoto(pastaJogo, caminhoRelativo, caminhoDisco);
+        }
+
+        private static string CalcularHmacSha256Hex(string texto, string chave)
+        {
+            byte[] keyBytes = AppConfig.Utf8SemBom.GetBytes(chave);
+            byte[] dataBytes = AppConfig.Utf8SemBom.GetBytes(texto);
+
+            using (var hmac = new HMACSHA256(keyBytes))
+            {
+                byte[] hash = hmac.ComputeHash(dataBytes);
+                var sb = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash)
+                    sb.Append(b.ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        // ============================================================
+        // MERGE 3-VIAS DE .CFG (USUARIO COMUM)
+        // ============================================================
+        public static bool AplicarArquivoBaixadoComMerge(string pastaJogo, string caminhoRelativo, byte[] bytesRemotos)
+        {
+            string destinoFinal = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
+
+            if (!EhArquivoConfigBepInEx(caminhoRelativo))
+            {
+                GameStorageService.EscreverBytesSeguro(destinoFinal, bytesRemotos);
+                return false;
+            }
+
+            string textoRemoto = LimparBom(Encoding.UTF8.GetString(bytesRemotos));
+            string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
+            bool preservouAlgoDoUsuario = false;
+
+            if (File.Exists(destinoFinal))
+            {
+                string textoBase = File.Exists(caminhoBase) ? File.ReadAllText(caminhoBase, Encoding.UTF8) : null;
+                string textoLocal = File.ReadAllText(destinoFinal, Encoding.UTF8);
+
+                string mesclado = MesclarCfgBepInEx(textoBase, textoLocal, textoRemoto, out int qtdPreservada);
+                GameStorageService.EscreverTextoSeguro(destinoFinal, mesclado);
+                preservouAlgoDoUsuario = qtdPreservada > 0;
+            }
+            else
+            {
+                GameStorageService.EscreverTextoSeguro(destinoFinal, textoRemoto);
+            }
+
+            GameStorageService.EscreverTextoSeguro(caminhoBase, textoRemoto);
+
+            return preservouAlgoDoUsuario;
+        }
+
+        public static int AplicarMergePosExtracaoZip(
+            string pastaJogo,
+            string pastaBackupConfigs,
+            string pastaBackupBase,
+            Action<string, string> aoLog)
+        {
+            if (string.IsNullOrEmpty(pastaBackupConfigs) || !Directory.Exists(pastaBackupConfigs))
+                return 0;
+
+            string pastaCfgDestino = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "config");
+            if (!Directory.Exists(pastaCfgDestino))
+                return 0;
+
+            int configsPreservadas = 0;
+
+            foreach (string arquivoExtraido in Directory.GetFiles(pastaCfgDestino, "*.cfg", SearchOption.AllDirectories))
+            {
+                string relDentroConfig = GameStorageService.ObterCaminhoRelativo(pastaCfgDestino, arquivoExtraido);
+                string arquivoLocalAntigo = Path.Combine(pastaBackupConfigs, relDentroConfig);
+
+                if (!File.Exists(arquivoLocalAntigo))
+                    continue;
+
+                string textoRemoto = File.ReadAllText(arquivoExtraido, Encoding.UTF8);
+                string textoLocal = File.ReadAllText(arquivoLocalAntigo, Encoding.UTF8);
+
+                string textoBase = null;
+                if (!string.IsNullOrEmpty(pastaBackupBase))
+                {
+                    string arquivoBaseAntigo = Path.Combine(pastaBackupBase, AppConfig.PastaBepInEx, "config", relDentroConfig);
+                    if (File.Exists(arquivoBaseAntigo))
+                        textoBase = File.ReadAllText(arquivoBaseAntigo, Encoding.UTF8);
+                }
+
+                string mesclado = MesclarCfgBepInEx(textoBase, textoLocal, textoRemoto, out int qtdPreservada);
+                if (qtdPreservada > 0)
+                {
+                    GameStorageService.EscreverTextoSeguro(arquivoExtraido, mesclado);
+                    configsPreservadas++;
+                    aoLog?.Invoke("CFG", "Config mesclada (mantidos seus ajustes): " + Path.GetFileName(arquivoExtraido));
+                }
+            }
+
+            return configsPreservadas;
+        }
+
+        private static string MesclarCfgBepInEx(string textoBase, string textoLocal, string textoRemoto, out int opcoesPreservadas)
+        {
+            opcoesPreservadas = 0;
+
+            Dictionary<string, string> mapaBase = null;
+            if (!string.IsNullOrEmpty(textoBase))
+                LerChavesEDefaultsCfg(textoBase, out mapaBase, out _);
+
+            LerChavesEDefaultsCfg(textoLocal, out var mapaLocal, out _);
+            LerChavesEDefaultsCfg(textoRemoto, out _, out var mapaDefaultsRemoto);
+
+            string remotoNormalizado = NormalizarQuebras(LimparBom(textoRemoto));
+            string[] linhasRemotas = remotoNormalizado.Split('\n');
+            var resultado = new List<string>(linhasRemotas.Length);
+            string secaoAtual = "";
+
+            foreach (string linhaOriginal in linhasRemotas)
+            {
+                string trim = linhaOriginal.Trim();
+
+                if (trim.Length == 0 || trim.StartsWith("#") || trim.StartsWith(";"))
+                {
+                    resultado.Add(linhaOriginal);
+                    continue;
+                }
+
+                if (trim.StartsWith("[") && trim.EndsWith("]"))
+                {
+                    secaoAtual = trim.Substring(1, trim.Length - 2).Trim();
+                    resultado.Add(linhaOriginal);
+                    continue;
+                }
+
+                int idxIgual = linhaOriginal.IndexOf('=');
+                if (idxIgual <= 0)
+                {
+                    resultado.Add(linhaOriginal);
+                    continue;
+                }
+
+                string chave = linhaOriginal.Substring(0, idxIgual).Trim();
+                string valorRemoto = linhaOriginal.Substring(idxIgual + 1).Trim();
+                string idCompleto = secaoAtual + "\n" + chave;
+
+                if (mapaLocal.TryGetValue(idCompleto, out string valorLocal) &&
+                    !ValoresCfgEquivalentes(valorLocal, valorRemoto))
+                {
+                    bool temBase = false;
+                    string valorBase = null;
+
+                    if (mapaBase != null && mapaBase.TryGetValue(idCompleto, out valorBase))
+                    {
+                        temBase = true;
+                    }
+                    else if (mapaDefaultsRemoto.TryGetValue(idCompleto, out valorBase))
+                    {
+                        temBase = true;
+                    }
+
+                    if (temBase)
+                    {
+                        bool usuarioMudou = !ValoresCfgEquivalentes(valorLocal, valorBase);
+                        bool githubMudou = !ValoresCfgEquivalentes(valorRemoto, valorBase);
+
+                        if (usuarioMudou && !githubMudou)
+                        {
+                            string prefixo = linhaOriginal.Substring(0, idxIgual + 1);
+                            resultado.Add(string.IsNullOrEmpty(valorLocal) ? prefixo : prefixo + " " + valorLocal);
+                            opcoesPreservadas++;
+                            continue;
+                        }
+                    }
+                }
+
+                resultado.Add(linhaOriginal);
+            }
+
+            return string.Join(Environment.NewLine, resultado);
+        }
+
+        private static void LerChavesEDefaultsCfg(
+            string conteudo,
+            out Dictionary<string, string> mapaValores,
+            out Dictionary<string, string> mapaDefaults)
+        {
+            mapaValores = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            mapaDefaults = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            if (string.IsNullOrEmpty(conteudo))
+                return;
+
+            string[] linhas = NormalizarQuebras(LimparBom(conteudo)).Split('\n');
+            string secaoAtual = "";
+            string defaultPendente = null;
+
+            foreach (string linha in linhas)
+            {
+                string trim = linha.Trim();
+                if (trim.Length == 0)
+                {
+                    defaultPendente = null;
+                    continue;
+                }
+
+                if (trim.StartsWith("#") || trim.StartsWith(";"))
+                {
+                    if (trim.StartsWith("# Default value:", StringComparison.OrdinalIgnoreCase))
+                        defaultPendente = trim.Substring("# Default value:".Length).Trim();
+                    continue;
+                }
+
+                if (trim.StartsWith("[") && trim.EndsWith("]"))
+                {
+                    secaoAtual = trim.Substring(1, trim.Length - 2).Trim();
+                    defaultPendente = null;
+                    continue;
+                }
+
+                int idxIgual = linha.IndexOf('=');
+                if (idxIgual <= 0)
+                {
+                    defaultPendente = null;
+                    continue;
+                }
+
+                string chave = linha.Substring(0, idxIgual).Trim();
+                string valor = linha.Substring(idxIgual + 1).Trim();
+                string idCompleto = secaoAtual + "\n" + chave;
+
+                mapaValores[idCompleto] = valor;
+                if (defaultPendente != null)
+                    mapaDefaults[idCompleto] = defaultPendente;
+
+                defaultPendente = null;
+            }
+        }
+
+        private static bool ValoresCfgEquivalentes(string a, string b)
+        {
+            string na = (a ?? "").Trim();
+            string nb = (b ?? "").Trim();
+
+            if (string.Equals(na, nb, StringComparison.Ordinal))
+                return true;
+
+            if (bool.TryParse(na, out bool ba) && bool.TryParse(nb, out bool bb))
+                return ba == bb;
+
+            const NumberStyles estiloNum = NumberStyles.Float;
+            if (decimal.TryParse(na, estiloNum, CultureInfo.InvariantCulture, out decimal da) &&
+                decimal.TryParse(nb, estiloNum, CultureInfo.InvariantCulture, out decimal db))
+            {
+                return da == db;
+            }
+
+            return false;
+        }
+
+        private static string LimparBom(string texto)
+        {
+            if (!string.IsNullOrEmpty(texto) && texto[0] == '\uFEFF')
+                return texto.Substring(1);
+            return texto ?? "";
+        }
+
+        private static string NormalizarQuebras(string texto)
+        {
+            return texto.Replace("\r\n", "\n").Replace("\r", "\n");
+        }
+
+        public static void RemoverArquivoObsoleto(string pastaJogo, string caminhoRelativo, Action<string, string> aoLogRemocao)
+        {
+            string caminhoDisco = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
+            string caminhoBase = CombinarCaminhoRelativo(CaminhoPastaConfigBase(pastaJogo), caminhoRelativo);
+
+            if (File.Exists(caminhoDisco))
+            {
+                GameStorageService.ExcluirArquivoSeguro(caminhoDisco);
+                string tag = EhArquivoConfigBepInEx(caminhoRelativo) ? "CFG-DEL" : "DEL";
+                aoLogRemocao?.Invoke(tag, "Removido conforme repositÃ³rio: " + caminhoRelativo);
+            }
+
+            if (File.Exists(caminhoBase))
+                GameStorageService.ExcluirArquivoSeguro(caminhoBase);
+        }
+    }
+}
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiGamerCompactoForm.cs =====
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiGamerCompactoForm : BaseModManagerForm
+    {
+        private const int AlturaFechada = 408;
+        private const int AlturaComLog = 560;
+
+        private Panel barraTema, pnlLogDrawer, pnlAdmBar;
+        private Label lblTitulo, lblStatus, lblVersao, lblCaminho, lblAviso;
+        private Button btnPlay, btnKill, btnHab, btnAtu, btnDesNoob, btnDesAll, btnPasta, btnAcesso, btnInst, btnToggleLog;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private CheckBox chkLau, chkMod;
+        private ProgressBar prog;
+        private RichTextBox txtLog;
+        private bool _logAberto, _sync;
+
+        public UiGamerCompactoForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+        }
+
+        private void Montar()
+        {
+            Text = "R.E.P.O. â€” Dashboard Gamer";
+            ClientSize = new Size(820, AlturaFechada);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            BackColor = Color.FromArgb(16, 18, 24);
+            Font = new Font("Segoe UI", 9F);
+
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(26, 30, 42), Color.Gold);
+            barraTema.Dock = DockStyle.Top;
+
+            // Topo compacto horizontal
+            var pnlTop = new Panel { Dock = DockStyle.Top, Height = 52, BackColor = Color.FromArgb(22, 25, 34) };
+            lblTitulo = new Label { Text = "R.E.P.O. MOD LAUNCHER  â€¢  v" + AppConfig.VersaoApp, ForeColor = Color.White, Font = new Font("Segoe UI", 11F, FontStyle.Bold), Location = new Point(16, 8), AutoSize = true };
+            lblCaminho = new Label { ForeColor = Color.FromArgb(150, 160, 175), Font = new Font("Segoe UI", 8F), Location = new Point(16, 30), Size = new Size(470, 16), AutoEllipsis = true };
+            btnInst = Btn("Update App", new Point(500, 11), new Size(96, 28), Color.FromArgb(52, 62, 84));
+            btnPasta = Btn("Pasta", new Point(604, 11), new Size(68, 28), Color.FromArgb(44, 50, 66));
+            btnAcesso = Btn("ADM / Beta", new Point(680, 11), new Size(122, 28), Color.FromArgb(84, 56, 134));
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+            pnlTop.Controls.AddRange(new Control[] { lblTitulo, lblCaminho, btnInst, btnPasta, btnAcesso });
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 22, BackColor = Color.FromArgb(204, 48, 38), ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            // Corpo principal em 2 colunas horizontais
+            var pnlBody = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(16, 18, 24) };
+
+            // Coluna Esquerda (Hero: Jogar + AÃ§Ãµes Principais)
+            var cardLeft = new RoundedPanel { Location = new Point(14, 12), Size = new Size(340, 260), FillColor = Color.FromArgb(24, 28, 38), BorderColor = Color.FromArgb(48, 56, 76) };
+            lblStatus = new Label { Location = new Point(14, 12), Size = new Size(312, 22), Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), ForeColor = Color.White, AutoEllipsis = true };
+            lblVersao = new Label { Location = new Point(14, 36), Size = new Size(312, 18), ForeColor = Color.LightGray, Font = new Font("Segoe UI", 8.25F), AutoEllipsis = true };
+
+            btnPlay = Btn("â–¶  JOGAR R.E.P.O.", new Point(14, 64), new Size(216, 58), Color.FromArgb(32, 168, 92), new Font("Segoe UI", 11F, FontStyle.Bold));
+            btnKill = Btn("FECHAR", new Point(238, 64), new Size(88, 58), Color.FromArgb(178, 46, 46));
+            btnHab = Btn("Habilitar ModPack", new Point(14, 134), new Size(152, 50), Color.FromArgb(36, 128, 76));
+            btnAtu = Btn("Baixar / Atualizar", new Point(174, 134), new Size(152, 50), Color.FromArgb(38, 110, 198));
+            btnDesNoob = Btn("SÃ³ Mods Pessoais", new Point(14, 194), new Size(152, 48), Color.FromArgb(196, 118, 28));
+            btnDesAll = Btn("Jogo Original", new Point(174, 194), new Size(152, 48), Color.FromArgb(164, 52, 52));
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+            cardLeft.Controls.AddRange(new Control[] { lblStatus, lblVersao, btnPlay, btnKill, btnHab, btnAtu, btnDesNoob, btnDesAll });
+
+            // Coluna Direita (Tiles GrÃ¡fico + Modo de Jogo)
+            var cardGraf = new RoundedPanel { Location = new Point(368, 12), Size = new Size(436, 122), FillColor = Color.FromArgb(24, 28, 38), BorderColor = Color.FromArgb(48, 56, 76) };
+            var lGt = new Label { Text = "PERFIL GRÃFICO", ForeColor = Color.Gold, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Location = new Point(14, 10), AutoSize = true };
+            btnGfDes = Btn("DESEMPENHO\n+ FPS", new Point(14, 34), new Size(130, 72), Color.FromArgb(14, 148, 150));
+            btnGfOri = Btn("ORIGINAL\nPadrÃ£o", new Point(153, 34), new Size(130, 72), Color.FromArgb(76, 90, 112));
+            btnGfQua = Btn("QUALIDADE\nVisual+", new Point(292, 34), new Size(130, 72), Color.FromArgb(142, 68, 173));
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+            cardGraf.Controls.AddRange(new Control[] { lGt, btnGfDes, btnGfOri, btnGfQua });
+
+            var cardModo = new RoundedPanel { Location = new Point(368, 146), Size = new Size(436, 126), FillColor = Color.FromArgb(28, 25, 42), BorderColor = Color.FromArgb(84, 68, 126) };
+            var lMt = new Label { Text = "MODO DE JOGO (BETA / ADM)", ForeColor = Color.FromArgb(215, 190, 255), Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Location = new Point(14, 10), AutoSize = true };
+            btnMdEst = Btn("ESTÃVEL\nOficial", new Point(14, 36), new Size(130, 74), Color.FromArgb(34, 126, 168));
+            btnMdBet = Btn("BETA\nTestes", new Point(153, 36), new Size(130, 74), Color.FromArgb(124, 68, 186));
+            btnMdPub = Btn("PÃšBLICO\nPublico.txt", new Point(292, 36), new Size(130, 74), Color.FromArgb(20, 125, 118));
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            cardModo.Controls.AddRange(new Control[] { lMt, btnMdEst, btnMdBet, btnMdPub });
+
+            // Faixa ADM rÃ¡pida
+            pnlAdmBar = new Panel { Location = new Point(14, 280), Size = new Size(790, 36), BackColor = Color.FromArgb(30, 34, 46), Visible = false };
+            chkLau = new CheckBox { Text = "Ign. Launcher", ForeColor = Color.White, Location = new Point(8, 8), AutoSize = true, Font = new Font("Segoe UI", 8F) };
+            chkMod = new CheckBox { Text = "Ign. Mods", ForeColor = Color.White, Location = new Point(108, 8), AutoSize = true, Font = new Font("Segoe UI", 8F) };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+            btnSync = Btn("Carimbar Sync", new Point(196, 5), new Size(116, 26), Color.FromArgb(108, 72, 168));
+            btnWl = Btn("ModsPermitidos", new Point(318, 5), new Size(124, 26), Color.FromArgb(74, 86, 104));
+            btnPubTxt = Btn("Publico.txt", new Point(448, 5), new Size(96, 26), Color.FromArgb(20, 125, 118));
+            btnPromover = Btn("Promover Beta -> EstÃ¡vel", new Point(550, 5), new Size(232, 26), Color.FromArgb(24, 134, 92));
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            pnlAdmBar.Controls.AddRange(new Control[] { chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+
+            // Barra de progresso + botÃ£o expandir log
+            prog = new ProgressBar { Location = new Point(14, 324), Size = new Size(650, 18) };
+            btnToggleLog = Btn("â–¼ Console", new Point(676, 320), new Size(128, 26), Color.FromArgb(42, 48, 64));
+            btnToggleLog.Click += (s, e) =>
+            {
+                _logAberto = !_logAberto;
+                pnlLogDrawer.Visible = _logAberto;
+                btnToggleLog.Text = _logAberto ? "â–² Ocultar Log" : "â–¼ Console";
+                ClientSize = new Size(820, _logAberto ? AlturaComLog : AlturaFechada);
+            };
+
+            pnlLogDrawer = new Panel { Dock = DockStyle.Bottom, Height = 152, Padding = new Padding(14, 4, 14, 12), BackColor = Color.FromArgb(16, 18, 24), Visible = false };
+            txtLog = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.FromArgb(12, 14, 18), ForeColor = Color.Gainsboro, Font = new Font("Consolas", 8.75F) };
+            pnlLogDrawer.Controls.Add(txtLog);
+
+            pnlBody.Controls.AddRange(new Control[] { cardLeft, cardGraf, cardModo, pnlAdmBar, prog, btnToggleLog });
+            Controls.AddRange(new Control[] { pnlBody, pnlLogDrawer, lblAviso, pnlTop, barraTema });
+        }
+
+        private Button Btn(string txt, Point p, Size sz, Color c, Font f = null)
+        {
+            var b = new Button { Text = txt, Location = p, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = c, ForeColor = Color.White, Font = f ?? new Font("Segoe UI", 8.25F, FontStyle.Bold), Cursor = Cursors.Hand, Tag = c };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        private void SetBtn(Button b, bool on, bool active = false)
+        {
+            b.Enabled = on;
+            b.FlatAppearance.BorderSize = active ? 3 : 0;
+            b.FlatAppearance.BorderColor = Color.Gold;
+            if (b.Tag is Color c) b.BackColor = on ? c : Color.FromArgb(52, 56, 66);
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                lblCaminho.Text = s.TextoCaminhoJogo;
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = s.TextoAvisoMods;
+                lblStatus.Text = s.TextoStatusMod;
+                lblVersao.Text = s.TextoStatusVersao;
+
+                btnAcesso.Text = s.TextoBtnAcesso; SetBtn(btnAcesso, !s.Ocupado);
+                SetBtn(btnPasta, s.LiberarModBotoes);
+                btnInst.Tag = s.InstaladorDesatualizado ? Color.FromArgb(204, 48, 38) : Color.FromArgb(52, 62, 84);
+                btnInst.Text = s.InstaladorDesatualizado ? "ATUALIZAR!" : "Update App";
+                SetBtn(btnInst, !s.Ocupado);
+
+                btnPlay.Text = s.JogoAberto ? "JOGO ABERTO" : (s.JogoAbrindo ? "ABRINDO..." : "â–¶  JOGAR R.E.P.O.");
+                SetBtn(btnPlay, s.PodeAbrirJogo);
+                SetBtn(btnKill, s.PodeFecharJogo);
+                SetBtn(btnHab, s.LiberarModBotoes);
+                SetBtn(btnAtu, s.LiberarModBotoes);
+                btnDesNoob.Text = s.ModoAdmin ? "Modo PÃºblico" : "SÃ³ Pessoais";
+                SetBtn(btnDesNoob, s.LiberarModBotoes);
+                SetBtn(btnDesAll, s.LiberarModBotoes);
+
+                SetBtn(btnGfDes, (s.PodeTrocarGrafico && s.DispDesempenho) || (s.ModoGraficoAtual == ModoGrafico.Desempenho && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Desempenho);
+                SetBtn(btnGfOri, s.PodeTrocarGrafico || (s.ModoGraficoAtual == ModoGrafico.Original && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Original);
+                SetBtn(btnGfQua, (s.PodeTrocarGrafico && s.DispQualidade) || (s.ModoGraficoAtual == ModoGrafico.Qualidade && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Qualidade);
+
+                btnMdPub.Visible = s.ModoAdmin;
+                SetBtn(btnMdEst, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Estavel && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Estavel);
+                SetBtn(btnMdBet, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Beta && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Beta);
+                SetBtn(btnMdPub, s.ModoAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Publico && !s.Ocupado)), s.ModoAdmin && s.ModoJogoAtual == ModoJogo.Publico);
+
+                pnlAdmBar.Visible = s.ModoAdmin;
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                SetBtn(btnSync, s.LiberarModBotoes && s.ModoAdmin);
+                SetBtn(btnWl, !s.Ocupado && s.ModoAdmin);
+                SetBtn(btnPubTxt, !s.Ocupado && s.ModoAdmin);
+                SetBtn(btnPromover, !s.Ocupado && s.ModoAdmin);
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Color.Gainsboro);
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int v, ProgressBarStyle st) { prog.Style = st; if (st == ProgressBarStyle.Continuous) prog.Value = v; }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiMacAquaForm.cs =====
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiMacAquaForm : BaseModManagerForm
+    {
+        private Panel barraTema, pgVisao, pgModos, pgLog, pgAdm;
+        private Button seg0, seg1, seg2, seg3, btnAcesso, btnPasta, btnInst;
+        private Button btnHab, btnAtu, btnDesNoob, btnDesAll, btnPlay, btnKill;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private Label lblStatus, lblVer, lblBak, lblAdm, lblCaminho, lblAviso, lblGfDica, lblMdDica;
+        private CheckBox chkLau, chkMod;
+        private ProgressBar prog;
+        private RichTextBox txtLog;
+        private int _segAtual;
+        private bool _sync;
+
+        public UiMacAquaForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+            SelecionarSegmento(0);
+        }
+
+        private void Montar()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ClientSize = new Size(640, 480);
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(242, 242, 247);
+            Font = new Font("Segoe UI", 9F);
+
+            Paint += (s, e) =>
+            {
+                using (var p = new Pen(Color.FromArgb(200, 200, 210), 1))
+                    e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
+            };
+
+            // Toolbar unificada estilo macOS com semÃ¡foro funcional Ã  esquerda e seletor segmentado no centro
+            var toolbar = new Panel { Dock = DockStyle.Top, Height = 52, BackColor = Color.FromArgb(232, 232, 238) };
+            HabilitarArrasteJanela(toolbar);
+
+            var dotClose = CriarSemaforo(Color.FromArgb(255, 95, 86), new Point(14, 19), () => Close());
+            var dotMin = CriarSemaforo(Color.FromArgb(255, 189, 46), new Point(34, 19), () => WindowState = FormWindowState.Minimized);
+            var dotDeco = CriarSemaforo(Color.FromArgb(39, 201, 63), new Point(54, 19), () => { });
+
+            var segBox = new RoundedPanel { Location = new Point(136, 11), Size = new Size(340, 30), FillColor = Color.FromArgb(216, 216, 224), BorderColor = Color.Transparent, CornerRadius = 8 };
+            seg0 = SegBtn("VisÃ£o Geral", 3, 82, () => SelecionarSegmento(0));
+            seg1 = SegBtn("Modos", 87, 82, () => SelecionarSegmento(1));
+            seg2 = SegBtn("Registro", 171, 82, () => SelecionarSegmento(2));
+            seg3 = SegBtn("ADM", 255, 82, () => SelecionarSegmento(3));
+            segBox.Controls.AddRange(new Control[] { seg0, seg1, seg2, seg3 });
+
+            btnAcesso = MacBtn("ADM / Beta", new Point(526, 12), new Size(100, 28), Color.White, Color.FromArgb(0, 122, 255));
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+            toolbar.Controls.AddRange(new Control[] { dotClose, dotMin, dotDeco, segBox, btnAcesso });
+
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(224, 226, 234), Color.FromArgb(0, 90, 200));
+            barraTema.Dock = DockStyle.Top;
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 24, BackColor = Color.FromArgb(255, 59, 48), ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            var foot = new Panel { Dock = DockStyle.Bottom, Height = 34, BackColor = Color.FromArgb(236, 236, 242) };
+            lblCaminho = new Label { Location = new Point(16, 9), Size = new Size(360, 16), ForeColor = Color.FromArgb(110, 110, 122), Font = new Font("Segoe UI", 8F), AutoEllipsis = true };
+            prog = new ProgressBar { Location = new Point(390, 10), Size = new Size(150, 14) };
+            btnPasta = MacBtn("Pasta...", new Point(550, 5), new Size(74, 24), Color.White, Color.FromArgb(50, 50, 60));
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            foot.Controls.AddRange(new Control[] { lblCaminho, prog, btnPasta });
+
+            var container = new Panel { Dock = DockStyle.Fill, BackColor = BackColor };
+
+            // --- VISÃƒO GERAL ---
+            pgVisao = new Panel { Dock = DockStyle.Fill };
+            var cardS = new RoundedPanel { Location = new Point(22, 16), Size = new Size(596, 112), FillColor = Color.White, BorderColor = Color.FromArgb(225, 225, 232), CornerRadius = 14 };
+            lblStatus = new Label { Location = new Point(18, 14), Size = new Size(440, 22), Font = new Font("Segoe UI", 10.5F, FontStyle.Bold) };
+            lblVer = new Label { Location = new Point(18, 40), Size = new Size(440, 18), ForeColor = Color.FromArgb(90, 90, 102) };
+            lblBak = new Label { Location = new Point(18, 62), Size = new Size(440, 18), ForeColor = Color.Gray, Font = new Font("Segoe UI", 8.25F) };
+            lblAdm = new Label { Location = new Point(18, 84), Size = new Size(440, 18), Font = new Font("Segoe UI", 8.25F, FontStyle.Bold) };
+            btnInst = MacBtn("v" + AppConfig.VersaoApp, new Point(474, 16), new Size(106, 28), Color.FromArgb(242, 242, 247), Color.FromArgb(0, 122, 255));
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            cardS.Controls.AddRange(new Control[] { lblStatus, lblVer, lblBak, lblAdm, btnInst });
+
+            btnHab = MacBtn("Habilitar ModPack", new Point(22, 144), new Size(290, 48), Color.FromArgb(52, 199, 89), Color.White);
+            btnAtu = MacBtn("Baixar / Atualizar", new Point(328, 144), new Size(290, 48), Color.FromArgb(0, 122, 255), Color.White);
+            btnDesNoob = MacBtn("Desabilitar sÃ³ ModPack", new Point(22, 202), new Size(290, 44), Color.White, Color.FromArgb(214, 116, 0));
+            btnDesAll = MacBtn("Desabilitar TODOS os Mods", new Point(328, 202), new Size(290, 44), Color.White, Color.FromArgb(220, 48, 42));
+            btnPlay = MacBtn("Abrir R.E.P.O. pela Steam", new Point(22, 266), new Size(424, 46), Color.FromArgb(28, 28, 30), Color.White);
+            btnKill = MacBtn("Fechar Jogo", new Point(458, 266), new Size(160, 46), Color.FromArgb(255, 232, 232), Color.FromArgb(215, 42, 36));
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+            pgVisao.Controls.AddRange(new Control[] { cardS, btnHab, btnAtu, btnDesNoob, btnDesAll, btnPlay, btnKill });
+
+            // --- MODOS ---
+            pgModos = new Panel { Dock = DockStyle.Fill };
+            var cG = new RoundedPanel { Location = new Point(22, 16), Size = new Size(596, 138), FillColor = Color.White, BorderColor = Color.FromArgb(225, 225, 232), CornerRadius = 14 };
+            var lGt = new Label { Text = "Modo GrÃ¡fico", Font = new Font("Segoe UI", 10F, FontStyle.Bold), Location = new Point(18, 12), AutoSize = true };
+            btnGfDes = MacBtn("Desempenho", new Point(18, 44), new Size(180, 48), Color.FromArgb(242, 242, 247), Color.Black);
+            btnGfOri = MacBtn("Original", new Point(208, 44), new Size(180, 48), Color.FromArgb(242, 242, 247), Color.Black);
+            btnGfQua = MacBtn("Qualidade", new Point(398, 44), new Size(180, 48), Color.FromArgb(242, 242, 247), Color.Black);
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+            lblGfDica = new Label { Location = new Point(18, 104), Size = new Size(560, 20), ForeColor = Color.Gray, Font = new Font("Segoe UI", 8.25F) };
+            cG.Controls.AddRange(new Control[] { lGt, btnGfDes, btnGfOri, btnGfQua, lblGfDica });
+
+            var cM = new RoundedPanel { Location = new Point(22, 168), Size = new Size(596, 142), FillColor = Color.White, BorderColor = Color.FromArgb(225, 225, 232), CornerRadius = 14 };
+            var lMt = new Label { Text = "Modo de Jogo", Font = new Font("Segoe UI", 10F, FontStyle.Bold), Location = new Point(18, 12), AutoSize = true };
+            btnMdEst = MacBtn("EstÃ¡vel", new Point(18, 44), new Size(180, 50), Color.FromArgb(242, 242, 247), Color.Black);
+            btnMdBet = MacBtn("Beta", new Point(208, 44), new Size(180, 50), Color.FromArgb(242, 242, 247), Color.Black);
+            btnMdPub = MacBtn("PÃºblico", new Point(398, 44), new Size(180, 50), Color.FromArgb(242, 242, 247), Color.Black);
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            lblMdDica = new Label { Location = new Point(18, 106), Size = new Size(560, 22), ForeColor = Color.Gray, Font = new Font("Segoe UI", 8.25F) };
+            cM.Controls.AddRange(new Control[] { lMt, btnMdEst, btnMdBet, btnMdPub, lblMdDica });
+            pgModos.Controls.AddRange(new Control[] { cG, cM });
+
+            // --- LOG ---
+            pgLog = new Panel { Dock = DockStyle.Fill, Padding = new Padding(22, 16, 22, 16) };
+            txtLog = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White, ForeColor = Color.FromArgb(30, 30, 34), Font = new Font("Consolas", 8.75F) };
+            pgLog.Controls.Add(txtLog);
+
+            // --- ADM ---
+            pgAdm = new Panel { Dock = DockStyle.Fill };
+            var cA = new RoundedPanel { Location = new Point(22, 16), Size = new Size(596, 250), FillColor = Color.White, BorderColor = Color.FromArgb(225, 225, 232), CornerRadius = 14 };
+            chkLau = new CheckBox { Text = "Ignorar trava do launcher", Location = new Point(20, 20), AutoSize = true };
+            chkMod = new CheckBox { Text = "Ignorar aviso/update dos mods", Location = new Point(240, 20), AutoSize = true };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+            btnSync = MacBtn("Carimbar net_sync.dat", new Point(20, 62), new Size(176, 48), Color.FromArgb(242, 238, 252), Color.FromArgb(88, 52, 164));
+            btnWl = MacBtn("ModsPermitidos.cfg", new Point(208, 62), new Size(176, 48), Color.FromArgb(242, 242, 247), Color.FromArgb(50, 56, 68));
+            btnPubTxt = MacBtn("Publico.txt", new Point(396, 62), new Size(176, 48), Color.FromArgb(226, 246, 244), Color.FromArgb(16, 118, 112));
+            btnPromover = MacBtn("Promover Beta -> EstÃ¡vel (Git)", new Point(20, 128), new Size(552, 46), Color.FromArgb(52, 199, 89), Color.White);
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            cA.Controls.AddRange(new Control[] { chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+            pgAdm.Controls.Add(cA);
+
+            container.Controls.AddRange(new Control[] { pgVisao, pgModos, pgLog, pgAdm });
+            Controls.AddRange(new Control[] { container, lblAviso, barraTema, toolbar, foot });
+        }
+
+        private Panel CriarSemaforo(Color cor, Point loc, Action click)
+        {
+            var p = new Panel { Location = loc, Size = new Size(13, 13), Cursor = Cursors.Hand, BackColor = Color.Transparent };
+            p.Paint += (s, e) => { e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; using (var b = new SolidBrush(cor)) e.Graphics.FillEllipse(b, 0, 0, 12, 12); };
+            p.Click += (s, e) => click();
+            return p;
+        }
+
+        private Button SegBtn(string txt, int x, int w, Action click)
+        {
+            var b = new Button { Text = txt, Location = new Point(x, 3), Size = new Size(w, 24), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 8.25F, FontStyle.Bold), Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderSize = 0;
+            b.Click += (s, e) => click();
+            return b;
+        }
+
+        private Button MacBtn(string txt, Point p, Size sz, Color back, Color fore)
+        {
+            var b = new Button { Text = txt, Location = p, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = fore, Font = new Font("Segoe UI", 8.75F, FontStyle.Bold), Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderColor = Color.FromArgb(215, 215, 224);
+            b.FlatAppearance.BorderSize = 1;
+            return b;
+        }
+
+        private void SelecionarSegmento(int idx)
+        {
+            _segAtual = idx;
+            pgVisao.Visible = idx == 0; pgModos.Visible = idx == 1; pgLog.Visible = idx == 2; pgAdm.Visible = idx == 3;
+            Button[] bs = { seg0, seg1, seg2, seg3 };
+            for (int i = 0; i < bs.Length; i++)
+            {
+                bs[i].BackColor = i == idx ? Color.White : Color.Transparent;
+                bs[i].ForeColor = i == idx ? Color.Black : Color.FromArgb(90, 90, 102);
+            }
+        }
+
+        private void SetChoice(Button b, bool active, bool enabled, Color cor)
+        {
+            b.Enabled = enabled;
+            b.BackColor = active ? cor : Color.FromArgb(242, 242, 247);
+            b.ForeColor = active ? Color.White : Color.FromArgb(40, 40, 48);
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                seg3.Visible = s.ModoAdmin;
+                if (!s.ModoAdmin && _segAtual == 3) SelecionarSegmento(0);
+
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = s.TextoAvisoMods;
+                lblCaminho.Text = s.TextoCaminhoJogo;
+                lblStatus.Text = s.TextoStatusMod; lblStatus.ForeColor = s.CorStatusMod;
+                lblVer.Text = s.TextoStatusVersao;
+                lblBak.Text = s.TextoStatusBackup;
+                lblAdm.Visible = s.ModoAdmin; lblAdm.Text = s.TextoStatusServidor; lblAdm.ForeColor = s.CorStatusServidor;
+
+                btnAcesso.Text = s.TextoBtnAcesso; btnAcesso.Enabled = !s.Ocupado;
+                btnPasta.Enabled = s.LiberarModBotoes;
+                btnInst.Text = s.InstaladorDesatualizado ? "Atualizar App!" : "v" + s.VersaoApp;
+                btnInst.BackColor = s.InstaladorDesatualizado ? Color.FromArgb(255, 59, 48) : Color.FromArgb(242, 242, 247);
+                btnInst.ForeColor = s.InstaladorDesatualizado ? Color.White : Color.FromArgb(0, 122, 255);
+                btnInst.Enabled = !s.Ocupado;
+
+                btnHab.Enabled = s.LiberarModBotoes; btnAtu.Enabled = s.LiberarModBotoes;
+                btnDesNoob.Text = s.ModoAdmin ? "Ativar Modo PÃºblico" : "Desabilitar sÃ³ ModPack";
+                btnDesNoob.Enabled = s.LiberarModBotoes; btnDesAll.Enabled = s.LiberarModBotoes;
+                btnPlay.Text = s.TextoBtnAbrirJogo; btnPlay.Enabled = s.PodeAbrirJogo;
+                btnKill.Enabled = s.PodeFecharJogo;
+
+                lblGfDica.Text = s.TextoGraficoDica;
+                SetChoice(btnGfDes, s.ModoGraficoAtual == ModoGrafico.Desempenho, (s.PodeTrocarGrafico && s.DispDesempenho) || (s.ModoGraficoAtual == ModoGrafico.Desempenho && !s.Ocupado), Color.FromArgb(0, 160, 165));
+                SetChoice(btnGfOri, s.ModoGraficoAtual == ModoGrafico.Original, s.PodeTrocarGrafico || (s.ModoGraficoAtual == ModoGrafico.Original && !s.Ocupado), Color.FromArgb(90, 100, 118));
+                SetChoice(btnGfQua, s.ModoGraficoAtual == ModoGrafico.Qualidade, (s.PodeTrocarGrafico && s.DispQualidade) || (s.ModoGraficoAtual == ModoGrafico.Qualidade && !s.Ocupado), Color.FromArgb(148, 70, 182));
+
+                lblMdDica.Text = s.ModoBetaOuAdmin ? s.TextoModoJogoDica : "DisponÃ­vel apÃ³s login Beta ou ADM.";
+                btnMdPub.Visible = s.ModoAdmin;
+                SetChoice(btnMdEst, s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Estavel, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Estavel && !s.Ocupado)), Color.FromArgb(0, 122, 255));
+                SetChoice(btnMdBet, s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Beta, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Beta && !s.Ocupado)), Color.FromArgb(142, 68, 173));
+                SetChoice(btnMdPub, s.ModoAdmin && s.ModoJogoAtual == ModoJogo.Publico, s.ModoAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Publico && !s.Ocupado)), Color.FromArgb(20, 138, 130));
+
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnSync.Enabled = s.LiberarModBotoes && s.ModoAdmin;
+                btnWl.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnPubTxt.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnPromover.Enabled = !s.Ocupado && s.ModoAdmin;
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Color.FromArgb(30, 30, 34));
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int v, ProgressBarStyle st) { prog.Style = st; if (st == ProgressBarStyle.Continuous) prog.Value = v; }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiMinimalistaFluentForm.cs =====
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiMinimalistaFluentForm : BaseModManagerForm
+    {
+        private Panel barraTema, pnlDetalhes, pnlAdmCard;
+        private RoundedPanel cardModoJogo;
+        private Label lblStatus, lblVersao, lblCaminho, lblAviso;
+        private Button btnPlay, btnKill, btnHab, btnAtu, btnDesNoob, btnDesAll, btnPasta, btnAcesso, btnInst, btnDetalhes;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private CheckBox chkLau, chkMod;
+        private ProgressBar prog;
+        private RichTextBox txtLog;
+        private bool _detalhesAbertos, _sync;
+
+        public UiMinimalistaFluentForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+        }
+
+        private void Montar()
+        {
+            Text = "R.E.P.O. â€” Clean Fluent";
+            ClientSize = new Size(540, 515);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            BackColor = Color.FromArgb(243, 245, 249);
+            Font = new Font("Segoe UI", 9.25F);
+
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(230, 236, 245), Color.FromArgb(24, 62, 128));
+            barraTema.Dock = DockStyle.Top;
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 24, BackColor = Color.FromArgb(196, 43, 28), ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            var pnlMain = new Panel { Dock = DockStyle.Fill, BackColor = BackColor };
+
+            // CabeÃ§alho super limpo
+            var lblHead = new Label { Text = "R.E.P.O. Mod Manager", Font = new Font("Segoe UI", 14F, FontStyle.Bold), ForeColor = Color.FromArgb(28, 32, 40), Location = new Point(20, 14), AutoSize = true };
+            btnAcesso = PillBtn("ADM / Beta", new Point(424, 16), new Size(96, 28), Color.FromArgb(228, 232, 240), Color.FromArgb(40, 46, 58));
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+
+            // Barra Ãºnica de status em card arredondado
+            var cardTop = new RoundedPanel { Location = new Point(20, 52), Size = new Size(500, 74), FillColor = Color.White, BorderColor = Color.FromArgb(220, 226, 236), CornerRadius = 12 };
+            lblStatus = new Label { Location = new Point(14, 10), Size = new Size(370, 22), Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), AutoEllipsis = true };
+            lblVersao = new Label { Location = new Point(14, 34), Size = new Size(370, 18), ForeColor = Color.FromArgb(90, 98, 112), Font = new Font("Segoe UI", 8.5F), AutoEllipsis = true };
+            lblCaminho = new Label { Location = new Point(14, 52), Size = new Size(370, 16), ForeColor = Color.FromArgb(135, 142, 155), Font = new Font("Segoe UI", 7.75F), AutoEllipsis = true };
+            btnPasta = PillBtn("Pasta", new Point(404, 12), new Size(82, 24), Color.FromArgb(236, 240, 248), Color.FromArgb(30, 50, 90));
+            btnInst = PillBtn("v" + AppConfig.VersaoApp, new Point(404, 42), new Size(82, 22), Color.FromArgb(236, 240, 248), Color.FromArgb(60, 70, 90));
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            cardTop.Controls.AddRange(new Control[] { lblStatus, lblVersao, lblCaminho, btnPasta, btnInst });
+
+            // AÃ§Ãµes principais
+            btnHab = PillBtn("Habilitar ModPack", new Point(20, 138), new Size(244, 44), Color.FromArgb(16, 124, 65), Color.White);
+            btnAtu = PillBtn("Baixar / Atualizar", new Point(276, 138), new Size(244, 44), Color.FromArgb(0, 103, 192), Color.White);
+            btnDesNoob = PillBtn("Desabilitar sÃ³ ModPack", new Point(20, 190), new Size(244, 36), Color.White, Color.FromArgb(170, 90, 10));
+            btnDesAll = PillBtn("Jogo Original (Sem Mods)", new Point(276, 190), new Size(244, 36), Color.White, Color.FromArgb(178, 42, 42));
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+
+            // Card GrÃ¡fico
+            var cardGraf = new RoundedPanel { Location = new Point(20, 238), Size = new Size(500, 68), FillColor = Color.White, BorderColor = Color.FromArgb(220, 226, 236), CornerRadius = 12 };
+            var lG = new Label { Text = "Modo GrÃ¡fico", Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), ForeColor = Color.FromArgb(80, 88, 102), Location = new Point(14, 8), AutoSize = true };
+            btnGfDes = PillBtn("Desempenho", new Point(14, 30), new Size(150, 28), Color.FromArgb(236, 240, 246), Color.FromArgb(30, 40, 56));
+            btnGfOri = PillBtn("Original", new Point(174, 30), new Size(150, 28), Color.FromArgb(236, 240, 246), Color.FromArgb(30, 40, 56));
+            btnGfQua = PillBtn("Qualidade", new Point(334, 30), new Size(150, 28), Color.FromArgb(236, 240, 246), Color.FromArgb(30, 40, 56));
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+            cardGraf.Controls.AddRange(new Control[] { lG, btnGfDes, btnGfOri, btnGfQua });
+
+            // Card Modo de Jogo (Beta / ADM)
+            cardModoJogo = new RoundedPanel { Location = new Point(20, 316), Size = new Size(500, 68), FillColor = Color.White, BorderColor = Color.FromArgb(204, 194, 232), CornerRadius = 12, Visible = false };
+            var lM = new Label { Text = "Modo de Jogo", Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), ForeColor = Color.FromArgb(92, 54, 152), Location = new Point(14, 8), AutoSize = true };
+            btnMdEst = PillBtn("EstÃ¡vel", new Point(14, 30), new Size(150, 28), Color.FromArgb(236, 240, 246), Color.FromArgb(30, 40, 56));
+            btnMdBet = PillBtn("Beta", new Point(174, 30), new Size(150, 28), Color.FromArgb(236, 240, 246), Color.FromArgb(30, 40, 56));
+            btnMdPub = PillBtn("PÃºblico", new Point(334, 30), new Size(150, 28), Color.FromArgb(236, 240, 246), Color.FromArgb(30, 40, 56));
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            cardModoJogo.Controls.AddRange(new Control[] { lM, btnMdEst, btnMdBet, btnMdPub });
+
+            // BotÃ£o Jogar + Fechar + Detalhes
+            btnPlay = PillBtn("Abrir R.E.P.O.", new Point(20, 396), new Size(260, 40), Color.FromArgb(24, 28, 36), Color.White);
+            btnKill = PillBtn("Fechar", new Point(288, 396), new Size(102, 40), Color.FromArgb(246, 224, 224), Color.FromArgb(168, 36, 36));
+            btnDetalhes = PillBtn("Detalhes â–¾", new Point(398, 396), new Size(122, 40), Color.FromArgb(228, 232, 240), Color.FromArgb(40, 46, 58));
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+            btnDetalhes.Click += (s, e) => { _detalhesAbertos = !_detalhesAbertos; AtualizarAltura(Controller.ObterSnapshot()); };
+
+            prog = new ProgressBar { Location = new Point(20, 444), Size = new Size(500, 10) };
+
+            // Gaveta expansÃ­vel (Log + ADM)
+            pnlDetalhes = new Panel { Location = new Point(20, 462), Size = new Size(500, 240), Visible = false };
+            txtLog = new RichTextBox { Location = new Point(0, 0), Size = new Size(500, 126), ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.White, ForeColor = Color.FromArgb(40, 46, 56), Font = new Font("Consolas", 8.5F) };
+
+            pnlAdmCard = new RoundedPanel { Location = new Point(0, 134), Size = new Size(500, 98), FillColor = Color.White, BorderColor = Color.FromArgb(215, 220, 232), Visible = false };
+            chkLau = new CheckBox { Text = "Ignorar launcher", Location = new Point(12, 8), AutoSize = true, Font = new Font("Segoe UI", 8.25F) };
+            chkMod = new CheckBox { Text = "Ignorar mods", Location = new Point(150, 8), AutoSize = true, Font = new Font("Segoe UI", 8.25F) };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+            btnSync = PillBtn("Carimbar Sync", new Point(12, 34), new Size(112, 26), Color.FromArgb(236, 232, 248), Color.FromArgb(84, 48, 146));
+            btnWl = PillBtn("ModsPermitidos", new Point(130, 34), new Size(116, 26), Color.FromArgb(236, 240, 246), Color.FromArgb(40, 50, 68));
+            btnPubTxt = PillBtn("Publico.txt", new Point(252, 34), new Size(92, 26), Color.FromArgb(224, 244, 242), Color.FromArgb(16, 108, 102));
+            btnPromover = PillBtn("Promover Beta -> EstÃ¡vel", new Point(350, 34), new Size(138, 26), Color.FromArgb(224, 244, 232), Color.FromArgb(20, 112, 68));
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            pnlAdmCard.Controls.AddRange(new Control[] { chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+            pnlDetalhes.Controls.AddRange(new Control[] { txtLog, pnlAdmCard });
+
+            pnlMain.Controls.AddRange(new Control[] { lblHead, btnAcesso, cardTop, btnHab, btnAtu, btnDesNoob, btnDesAll, cardGraf, cardModoJogo, btnPlay, btnKill, btnDetalhes, prog, pnlDetalhes });
+            Controls.AddRange(new Control[] { pnlMain, lblAviso, barraTema });
+        }
+
+        private Button PillBtn(string txt, Point p, Size sz, Color back, Color fore)
+        {
+            var b = new Button { Text = txt, Location = p, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = fore, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderColor = Color.FromArgb(215, 222, 234);
+            b.FlatAppearance.BorderSize = 1;
+            return b;
+        }
+
+        private void MarcarSelecao(Button b, bool ativo, bool enabled, Color corAtivo)
+        {
+            b.Enabled = enabled;
+            b.BackColor = ativo ? corAtivo : Color.FromArgb(236, 240, 246);
+            b.ForeColor = ativo ? Color.White : Color.FromArgb(40, 48, 62);
+        }
+
+        private void AtualizarAltura(EstadoSnapshot s)
+        {
+            int y = cardModoJogo.Visible ? 394 : 316;
+            btnPlay.Top = btnKill.Top = btnDetalhes.Top = y;
+            prog.Top = y + 48;
+            pnlDetalhes.Top = y + 66;
+            pnlDetalhes.Visible = _detalhesAbertos;
+            pnlAdmCard.Visible = s.ModoAdmin;
+            btnDetalhes.Text = _detalhesAbertos ? "Detalhes â–´" : "Detalhes â–¾";
+
+            int extraTopo = (s.ModoAdmin ? 32 : 0) + (s.MostrarAvisoMods ? 24 : 0);
+            int hDetalhes = _detalhesAbertos ? (s.ModoAdmin ? 242 : 140) : 0;
+            ClientSize = new Size(540, extraTopo + y + 72 + hDetalhes);
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = s.TextoAvisoMods;
+                lblStatus.Text = s.TextoStatusMod; lblStatus.ForeColor = s.CorStatusMod;
+                lblVersao.Text = s.TextoStatusVersao;
+                lblCaminho.Text = s.TextoCaminhoJogo;
+
+                btnAcesso.Text = s.TextoBtnAcesso; btnAcesso.Enabled = !s.Ocupado;
+                btnPasta.Enabled = s.LiberarModBotoes;
+                btnInst.Text = s.InstaladorDesatualizado ? "Atualizar!" : "v" + s.VersaoApp;
+                btnInst.BackColor = s.InstaladorDesatualizado ? Color.FromArgb(204, 48, 38) : Color.FromArgb(236, 240, 248);
+                btnInst.ForeColor = s.InstaladorDesatualizado ? Color.White : Color.FromArgb(60, 70, 90);
+                btnInst.Enabled = !s.Ocupado;
+
+                btnHab.Enabled = s.LiberarModBotoes;
+                btnAtu.Enabled = s.LiberarModBotoes;
+                btnDesNoob.Text = s.ModoAdmin ? "Ativar Modo PÃºblico" : "Desabilitar sÃ³ ModPack";
+                btnDesNoob.Enabled = s.LiberarModBotoes;
+                btnDesAll.Enabled = s.LiberarModBotoes;
+
+                btnPlay.Text = s.TextoBtnAbrirJogo; btnPlay.Enabled = s.PodeAbrirJogo;
+                btnKill.Enabled = s.PodeFecharJogo;
+
+                MarcarSelecao(btnGfDes, s.ModoGraficoAtual == ModoGrafico.Desempenho, (s.PodeTrocarGrafico && s.DispDesempenho) || (s.ModoGraficoAtual == ModoGrafico.Desempenho && !s.Ocupado), Color.FromArgb(14, 148, 150));
+                MarcarSelecao(btnGfOri, s.ModoGraficoAtual == ModoGrafico.Original, s.PodeTrocarGrafico || (s.ModoGraficoAtual == ModoGrafico.Original && !s.Ocupado), Color.FromArgb(64, 78, 98));
+                MarcarSelecao(btnGfQua, s.ModoGraficoAtual == ModoGrafico.Qualidade, (s.PodeTrocarGrafico && s.DispQualidade) || (s.ModoGraficoAtual == ModoGrafico.Qualidade && !s.Ocupado), Color.FromArgb(132, 58, 168));
+
+                cardModoJogo.Visible = s.ModoBetaOuAdmin;
+                btnMdPub.Visible = s.ModoAdmin;
+                MarcarSelecao(btnMdEst, s.ModoJogoAtual == ModoJogo.Estavel, s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Estavel && !s.Ocupado), Color.FromArgb(28, 118, 168));
+                MarcarSelecao(btnMdBet, s.ModoJogoAtual == ModoJogo.Beta, s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Beta && !s.Ocupado), Color.FromArgb(118, 62, 182));
+                MarcarSelecao(btnMdPub, s.ModoJogoAtual == ModoJogo.Publico, s.ModoAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Publico && !s.Ocupado)), Color.FromArgb(20, 125, 118));
+
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnSync.Enabled = s.LiberarModBotoes && s.ModoAdmin;
+                btnWl.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnPubTxt.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnPromover.Enabled = !s.Ocupado && s.ModoAdmin;
+
+                AtualizarAltura(s);
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Color.FromArgb(30, 36, 48));
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int v, ProgressBarStyle st) { prog.Style = st; if (st == ProgressBarStyle.Continuous) prog.Value = v; }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiModernoSidebarForm.cs =====
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiModernoSidebarForm : BaseModManagerForm
+    {
+        private Panel pnlSide, pnlPages, pgInicio, pgModos, pgConsole, pgAdmin, barraTema;
+        private Button navInicio, navModos, navConsole, navAdmin, btnAcesso, btnPasta, btnInst;
+        private Button btnHab, btnAtu, btnDesNoob, btnDesAll, btnPlay, btnKill;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private Label lblCaminho, lblStatusMod, lblStatusVer, lblStatusBak, lblStatusAdm, lblAviso;
+        private Label lblGrafCur, lblGrafDica, lblModoCur, lblModoDica;
+        private CheckBox chkLau, chkMod;
+        private ProgressBar prog;
+        private RichTextBox txtLog;
+        private int _paginaAtual;
+        private bool _sync;
+
+        public UiModernoSidebarForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+            SelecionarPagina(0);
+        }
+
+        private void Montar()
+        {
+            Text = "R.E.P.O. Launcher â€” Modern Sidebar";
+            ClientSize = new Size(760, 520);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            BackColor = Color.FromArgb(24, 26, 32);
+            Font = new Font("Segoe UI", 9.25F);
+
+            // Barra lateral esquerda fixa
+            pnlSide = new Panel { Dock = DockStyle.Left, Width = 188, BackColor = Color.FromArgb(18, 20, 26) };
+            var lblBrand = new Label { Text = "R.E.P.O.\nNOOBSUPREMO", ForeColor = Color.White, Font = new Font("Segoe UI", 12F, FontStyle.Bold), Location = new Point(16, 16), AutoSize = true };
+            var lblVer = new Label { Text = "v" + AppConfig.VersaoApp, ForeColor = Color.FromArgb(120, 130, 150), Font = new Font("Segoe UI", 8.25F), Location = new Point(18, 62), AutoSize = true };
+
+            navInicio = CriarNavBtn("InÃ­cio & Jogar", 98, () => SelecionarPagina(0));
+            navModos = CriarNavBtn("Modos & GrÃ¡fico", 142, () => SelecionarPagina(1));
+            navConsole = CriarNavBtn("Console / Log", 186, () => SelecionarPagina(2));
+            navAdmin = CriarNavBtn("Painel ADM", 230, () => SelecionarPagina(3));
+
+            btnInst = CriarFlatBtn("Atualizar Launcher", new Point(14, 386), new Size(160, 34), Color.FromArgb(44, 52, 68));
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            btnPasta = CriarFlatBtn("Alterar Pasta", new Point(14, 428), new Size(160, 32), Color.FromArgb(36, 40, 52));
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            btnAcesso = CriarFlatBtn("ADM / Beta", new Point(14, 468), new Size(160, 34), Color.FromArgb(62, 50, 96));
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+
+            pnlSide.Controls.AddRange(new Control[] { lblBrand, lblVer, navInicio, navModos, navConsole, navAdmin, btnInst, btnPasta, btnAcesso });
+
+            // Ãrea direita
+            var pnlRight = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(24, 26, 32) };
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(32, 36, 46), Color.Gold);
+            barraTema.Dock = DockStyle.Top;
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 26, BackColor = Color.FromArgb(196, 48, 42), ForeColor = Color.White, Font = new Font("Segoe UI", 8.75F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            var pnlFoot = new Panel { Dock = DockStyle.Bottom, Height = 30, BackColor = Color.FromArgb(20, 22, 28) };
+            lblCaminho = new Label { Location = new Point(14, 7), Size = new Size(340, 16), ForeColor = Color.FromArgb(145, 154, 170), Font = new Font("Segoe UI", 8F), AutoEllipsis = true };
+            prog = new ProgressBar { Location = new Point(366, 8), Size = new Size(190, 14) };
+            pnlFoot.Controls.AddRange(new Control[] { lblCaminho, prog });
+
+            pnlPages = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(24, 26, 32) };
+
+            // --- PÃGINA 0: INÃCIO ---
+            pgInicio = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16) };
+            var cardStatus = new RoundedPanel { Location = new Point(18, 14), Size = new Size(534, 120), FillColor = Color.FromArgb(32, 35, 44), BorderColor = Color.FromArgb(52, 58, 72) };
+            lblStatusMod = new Label { Location = new Point(16, 14), AutoSize = true, Font = new Font("Segoe UI", 10.5F, FontStyle.Bold), ForeColor = Color.White };
+            lblStatusVer = new Label { Location = new Point(16, 42), AutoSize = true, ForeColor = Color.LightGray };
+            lblStatusBak = new Label { Location = new Point(16, 66), AutoSize = true, ForeColor = Color.FromArgb(150, 160, 175), Font = new Font("Segoe UI", 8.5F) };
+            lblStatusAdm = new Label { Location = new Point(16, 90), AutoSize = true, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold) };
+            cardStatus.Controls.AddRange(new Control[] { lblStatusMod, lblStatusVer, lblStatusBak, lblStatusAdm });
+
+            btnHab = CriarFlatBtn("Habilitar ModPack", new Point(18, 150), new Size(260, 62), Color.FromArgb(34, 148, 86));
+            btnAtu = CriarFlatBtn("Baixar / Atualizar", new Point(292, 150), new Size(260, 62), Color.FromArgb(46, 118, 214));
+            btnDesNoob = CriarFlatBtn("Desabilitar sÃ³ ModPack", new Point(18, 224), new Size(260, 56), Color.FromArgb(196, 120, 32));
+            btnDesAll = CriarFlatBtn("Desabilitar TODOS\n(Jogo Original)", new Point(292, 224), new Size(260, 56), Color.FromArgb(186, 56, 54));
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+
+            btnPlay = CriarFlatBtn("â–¶  ABRIR R.E.P.O. PELA STEAM", new Point(18, 304), new Size(364, 52), Color.FromArgb(88, 101, 242), new Font("Segoe UI", 10.5F, FontStyle.Bold));
+            btnKill = CriarFlatBtn("FECHAR JOGO", new Point(394, 304), new Size(158, 52), Color.FromArgb(164, 46, 46));
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+            pgInicio.Controls.AddRange(new Control[] { cardStatus, btnHab, btnAtu, btnDesNoob, btnDesAll, btnPlay, btnKill });
+
+            // --- PÃGINA 1: MODOS & GRÃFICO ---
+            pgModos = new Panel { Dock = DockStyle.Fill };
+            var cardGraf = new RoundedPanel { Location = new Point(18, 14), Size = new Size(534, 160), FillColor = Color.FromArgb(32, 35, 44), BorderColor = Color.FromArgb(52, 58, 72) };
+            lblGrafCur = new Label { Location = new Point(16, 14), AutoSize = true, ForeColor = Color.Gold, Font = new Font("Segoe UI", 10F, FontStyle.Bold) };
+            btnGfDes = CriarFlatBtn("DESEMPENHO", new Point(16, 48), new Size(160, 62), Color.FromArgb(14, 148, 150));
+            btnGfOri = CriarFlatBtn("ORIGINAL", new Point(187, 48), new Size(160, 62), Color.FromArgb(78, 92, 114));
+            btnGfQua = CriarFlatBtn("QUALIDADE", new Point(358, 48), new Size(160, 62), Color.FromArgb(142, 68, 173));
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+            lblGrafDica = new Label { Location = new Point(16, 122), Size = new Size(502, 24), ForeColor = Color.FromArgb(170, 178, 192), Font = new Font("Segoe UI", 8.25F) };
+            cardGraf.Controls.AddRange(new Control[] { lblGrafCur, btnGfDes, btnGfOri, btnGfQua, lblGrafDica });
+
+            var cardModo = new RoundedPanel { Location = new Point(18, 190), Size = new Size(534, 168), FillColor = Color.FromArgb(36, 32, 50), BorderColor = Color.FromArgb(88, 72, 124) };
+            lblModoCur = new Label { Location = new Point(16, 14), AutoSize = true, ForeColor = Color.FromArgb(215, 190, 255), Font = new Font("Segoe UI", 10F, FontStyle.Bold) };
+            btnMdEst = CriarFlatBtn("ESTÃVEL\nOficial", new Point(16, 50), new Size(160, 64), Color.FromArgb(34, 126, 168));
+            btnMdBet = CriarFlatBtn("BETA\nTestes", new Point(187, 50), new Size(160, 64), Color.FromArgb(124, 68, 186));
+            btnMdPub = CriarFlatBtn("PÃšBLICO\nSÃ³ Publico.txt", new Point(358, 50), new Size(160, 64), Color.FromArgb(20, 125, 118));
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            lblModoDica = new Label { Location = new Point(16, 126), Size = new Size(502, 28), ForeColor = Color.FromArgb(185, 192, 208), Font = new Font("Segoe UI", 8.25F) };
+            cardModo.Controls.AddRange(new Control[] { lblModoCur, btnMdEst, btnMdBet, btnMdPub, lblModoDica });
+            pgModos.Controls.AddRange(new Control[] { cardGraf, cardModo });
+
+            // --- PÃGINA 2: CONSOLE ---
+            pgConsole = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16) };
+            txtLog = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = Color.FromArgb(16, 18, 23), ForeColor = Color.FromArgb(225, 230, 238), Font = new Font("Consolas", 9F) };
+            pgConsole.Controls.Add(txtLog);
+
+            // --- PÃGINA 3: ADMIN ---
+            pgAdmin = new Panel { Dock = DockStyle.Fill };
+            var cardAdm = new RoundedPanel { Location = new Point(18, 14), Size = new Size(534, 280), FillColor = Color.FromArgb(32, 35, 44), BorderColor = Color.FromArgb(90, 74, 42) };
+            var lblAdmT = new Label { Text = "CONTROLES ADMINISTRADOR (HOST)", Location = new Point(16, 14), AutoSize = true, ForeColor = Color.Gold, Font = new Font("Segoe UI", 10F, FontStyle.Bold) };
+            chkLau = new CheckBox { Text = "Ignorar trava do launcher", Location = new Point(16, 46), AutoSize = true, ForeColor = Color.White };
+            chkMod = new CheckBox { Text = "Ignorar aviso/update dos mods", Location = new Point(240, 46), AutoSize = true, ForeColor = Color.White };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+            btnSync = CriarFlatBtn("Carimbar net_sync.dat", new Point(16, 86), new Size(160, 56), Color.FromArgb(108, 72, 168));
+            btnWl = CriarFlatBtn("ModsPermitidos.cfg", new Point(187, 86), new Size(160, 56), Color.FromArgb(74, 86, 104));
+            btnPubTxt = CriarFlatBtn("Abrir Publico.txt", new Point(358, 86), new Size(160, 56), Color.FromArgb(20, 125, 118));
+            btnPromover = CriarFlatBtn("Promover Beta -> EstÃ¡vel (Git Commit & Push)", new Point(16, 160), new Size(502, 50), Color.FromArgb(24, 134, 92));
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            cardAdm.Controls.AddRange(new Control[] { lblAdmT, chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+            pgAdmin.Controls.Add(cardAdm);
+
+            pnlPages.Controls.AddRange(new Control[] { pgInicio, pgModos, pgConsole, pgAdmin });
+            pnlRight.Controls.AddRange(new Control[] { pnlPages, lblAviso, barraTema, pnlFoot });
+            Controls.Add(pnlRight);
+            Controls.Add(pnlSide);
+        }
+
+        private Button CriarNavBtn(string texto, int top, Action aoClick)
+        {
+            var b = new Button { Text = "  " + texto, Location = new Point(10, top), Size = new Size(168, 36), FlatStyle = FlatStyle.Flat, BackColor = Color.Transparent, ForeColor = Color.FromArgb(185, 194, 210), TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Segoe UI", 9.25F, FontStyle.Bold), Cursor = Cursors.Hand };
+            b.FlatAppearance.BorderSize = 0;
+            b.Click += (s, e) => aoClick();
+            return b;
+        }
+
+        private Button CriarFlatBtn(string texto, Point loc, Size sz, Color cor, Font f = null)
+        {
+            var b = new Button { Text = texto, Location = loc, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = cor, ForeColor = Color.White, Font = f ?? new Font("Segoe UI", 8.75F, FontStyle.Bold), Cursor = Cursors.Hand, Tag = cor };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        private void SelecionarPagina(int idx)
+        {
+            _paginaAtual = idx;
+            pgInicio.Visible = idx == 0;
+            pgModos.Visible = idx == 1;
+            pgConsole.Visible = idx == 2;
+            pgAdmin.Visible = idx == 3;
+
+            Button[] navs = { navInicio, navModos, navConsole, navAdmin };
+            for (int i = 0; i < navs.Length; i++)
+            {
+                navs[i].BackColor = i == idx ? Color.FromArgb(52, 58, 76) : Color.Transparent;
+                navs[i].ForeColor = i == idx ? Color.White : Color.FromArgb(165, 174, 190);
+            }
+        }
+
+        private void SetBtn(Button b, bool on, bool destaque = false)
+        {
+            b.Enabled = on;
+            b.FlatAppearance.BorderSize = destaque ? 2 : 0;
+            b.FlatAppearance.BorderColor = Color.Gold;
+            if (b.Tag is Color c) b.BackColor = on ? c : Color.FromArgb(62, 66, 76);
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                navAdmin.Visible = s.ModoAdmin;
+                if (!s.ModoAdmin && _paginaAtual == 3) SelecionarPagina(0);
+
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = s.TextoAvisoMods;
+                lblCaminho.Text = s.TextoCaminhoJogo;
+                btnAcesso.Text = s.TextoBtnAcesso; SetBtn(btnAcesso, !s.Ocupado);
+                SetBtn(btnPasta, s.LiberarModBotoes);
+                btnInst.Text = s.TextoBtnInstalador;
+                btnInst.Tag = s.InstaladorDesatualizado ? Color.FromArgb(204, 48, 38) : Color.FromArgb(44, 52, 68);
+                SetBtn(btnInst, !s.Ocupado);
+
+                lblStatusMod.Text = s.TextoStatusMod; lblStatusMod.ForeColor = s.CorStatusMod.GetBrightness() < 0.4f ? Color.LightGreen : s.CorStatusMod;
+                lblStatusVer.Text = s.TextoStatusVersao;
+                lblStatusBak.Text = s.TextoStatusBackup;
+                lblStatusAdm.Visible = s.ModoAdmin; lblStatusAdm.Text = s.TextoStatusServidor; lblStatusAdm.ForeColor = Color.Cyan;
+
+                btnHab.Text = s.TextoBtnHabilitar; SetBtn(btnHab, s.LiberarModBotoes);
+                btnAtu.Text = s.TextoBtnAtualizar; SetBtn(btnAtu, s.LiberarModBotoes);
+                btnDesNoob.Text = s.TextoBtnDesabilitarNoob; SetBtn(btnDesNoob, s.LiberarModBotoes);
+                SetBtn(btnDesAll, s.LiberarModBotoes);
+                btnPlay.Text = "â–¶  " + s.TextoBtnAbrirJogo.ToUpperInvariant(); SetBtn(btnPlay, s.PodeAbrirJogo);
+                btnKill.Text = s.TextoBtnFecharJogo; SetBtn(btnKill, s.PodeFecharJogo);
+
+                lblGrafCur.Text = s.TextoGraficoAtual; lblGrafDica.Text = s.TextoGraficoDica;
+                SetBtn(btnGfDes, (s.PodeTrocarGrafico && s.DispDesempenho) || (s.ModoGraficoAtual == ModoGrafico.Desempenho && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Desempenho);
+                SetBtn(btnGfOri, s.PodeTrocarGrafico || (s.ModoGraficoAtual == ModoGrafico.Original && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Original);
+                SetBtn(btnGfQua, (s.PodeTrocarGrafico && s.DispQualidade) || (s.ModoGraficoAtual == ModoGrafico.Qualidade && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Qualidade);
+
+                lblModoCur.Text = s.ModoBetaOuAdmin ? s.TextoModoJogoAtual : "MODO DE JOGO (FaÃ§a login Beta/ADM)";
+                lblModoDica.Text = s.ModoBetaOuAdmin ? s.TextoModoJogoDica : "DisponÃ­vel apenas para contas Beta Tester e ADM.";
+                btnMdPub.Visible = s.ModoAdmin;
+                SetBtn(btnMdEst, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Estavel && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Estavel);
+                SetBtn(btnMdBet, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Beta && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Beta);
+                SetBtn(btnMdPub, s.ModoAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Publico && !s.Ocupado)), s.ModoAdmin && s.ModoJogoAtual == ModoJogo.Publico);
+
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                SetBtn(btnSync, s.LiberarModBotoes && s.ModoAdmin);
+                SetBtn(btnWl, !s.Ocupado && s.ModoAdmin);
+                SetBtn(btnPubTxt, !s.Ocupado && s.ModoAdmin);
+                SetBtn(btnPromover, !s.Ocupado && s.ModoAdmin);
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Color.FromArgb(228, 234, 244));
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int v, ProgressBarStyle st) { prog.Style = st; if (st == ProgressBarStyle.Continuous) prog.Value = v; }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiPrimitives.cs =====
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    internal static class UiCatalogo
+    {
+        public static readonly string[] Nomes =
+        {
+            "0 - PadrÃ£o (Atual)",
+            "1 - Windows XP (ClÃ¡ssico Luna)",
+            "2 - Launcher Moderno (Sidebar)",
+            "3 - Dashboard Gamer Horizontal",
+            "4 - Minimalista Clean (Win11)",
+            "5 - Terminal TÃ¡tico (HUD R.E.P.O.)",
+            "6 - macOS Clean (Toolbar)",
+            "7 - Assistente em Passos"
+        };
+
+        public static string ObterNome(int index)
+        {
+            if (index < 0 || index >= Nomes.Length) return Nomes[0];
+            return Nomes[index];
+        }
+
+        public static BaseModManagerForm CriarJanela(int index, ModManagerController controller)
+        {
+            switch (index)
+            {
+                case 1: return new UiWindowsXpForm(controller);
+                case 2: return new UiModernoSidebarForm(controller);
+                case 3: return new UiGamerCompactoForm(controller);
+                case 4: return new UiMinimalistaFluentForm(controller);
+                case 5: return new UiTaticoHudForm(controller);
+                case 6: return new UiMacAquaForm(controller);
+                case 7: return new UiWizardPassosForm(controller);
+                default: return new MainForm(controller);
+            }
+        }
+    }
+
+    internal sealed class ModManagerAppContext : ApplicationContext
+    {
+        private readonly ModManagerController _controller;
+        private bool _trocandoJanela;
+
+        public ModManagerAppContext(ModManagerController controller)
+        {
+            _controller = controller;
+            _controller.EstiloInterfaceAlterado += OnTrocarEstilo;
+
+            var inicial = UiCatalogo.CriarJanela(0, _controller);
+            MainForm = inicial;
+            inicial.Show();
+        }
+
+        private void OnTrocarEstilo(int novoIndex)
+        {
+            var antiga = MainForm;
+            if (antiga != null && antiga.InvokeRequired)
+            {
+                antiga.BeginInvoke(new Action(() => OnTrocarEstilo(novoIndex)));
+                return;
+            }
+
+            _trocandoJanela = true;
+            try
+            {
+                Point centroAntigo = antiga != null
+                    ? new Point(antiga.Left + antiga.Width / 2, antiga.Top + antiga.Height / 2)
+                    : Point.Empty;
+
+                var nova = UiCatalogo.CriarJanela(novoIndex, _controller);
+                if (centroAntigo != Point.Empty)
+                {
+                    nova.StartPosition = FormStartPosition.Manual;
+                    Rectangle wa = Screen.FromPoint(centroAntigo).WorkingArea;
+                    int x = Math.Max(wa.Left + 8, Math.Min(wa.Right - nova.Width - 8, centroAntigo.X - nova.Width / 2));
+                    int y = Math.Max(wa.Top + 8, Math.Min(wa.Bottom - nova.Height - 8, centroAntigo.Y - nova.Height / 2));
+                    nova.Location = new Point(x, y);
+                }
+
+                MainForm = nova;
+                nova.Show();
+
+                if (antiga != null && !antiga.IsDisposed)
+                    antiga.Close();
+            }
+            finally
+            {
+                _trocandoJanela = false;
+            }
+        }
+
+        protected override void OnMainFormClosed(object sender, EventArgs e)
+        {
+            if (_trocandoJanela) return;
+            _controller.EstiloInterfaceAlterado -= OnTrocarEstilo;
+            base.OnMainFormClosed(sender, e);
+        }
+    }
+
+    public abstract class BaseModManagerForm : Form
+    {
+        internal readonly ModManagerController Controller;
+
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wp, int lp);
+
+        protected BaseModManagerForm(ModManagerController controller)
+        {
+            Controller = controller;
+            DoubleBuffered = true;
+            try
+            {
+                Icon ic = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                if (ic != null) Icon = ic;
+            }
+            catch { }
+
+            Controller.EstadoAtualizado += OnEstadoController;
+            Controller.LogRecebido += OnLogController;
+            Controller.ProgressoAlterado += OnProgressoController;
+
+            Shown += async (s, e) =>
+            {
+                RecarregarHistoricoLogs();
+                AplicarEstado(Controller.ObterSnapshot());
+                await Controller.InicializarSeNecessarioAsync(this);
+            };
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            Controller.EstadoAtualizado -= OnEstadoController;
+            Controller.LogRecebido -= OnLogController;
+            Controller.ProgressoAlterado -= OnProgressoController;
+            base.OnFormClosed(e);
+        }
+
+        private void OnEstadoController(EstadoSnapshot s)
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired) { try { BeginInvoke(new Action(() => AplicarEstado(s))); } catch { } return; }
+            AplicarEstado(s);
+        }
+
+        private void OnLogController(EntradaLog entrada)
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired) { try { BeginInvoke(new Action(() => AnexarLog(entrada))); } catch { } return; }
+            AnexarLog(entrada);
+        }
+
+        private void OnProgressoController(int valor, ProgressBarStyle estilo)
+        {
+            if (IsDisposed || Disposing) return;
+            if (InvokeRequired) { try { BeginInvoke(new Action(() => AtualizarProgresso(valor, estilo))); } catch { } return; }
+            AtualizarProgresso(valor, estilo);
+        }
+
+        protected void RecarregarHistoricoLogs()
+        {
+            LimparLogUi();
+            foreach (var item in Controller.ObterHistoricoLogs())
+                AnexarLog(item);
+        }
+
+        protected abstract void AplicarEstado(EstadoSnapshot s);
+        protected abstract void AnexarLog(EntradaLog entrada);
+        protected abstract void LimparLogUi();
+        protected abstract void AtualizarProgresso(int valor, ProgressBarStyle estilo);
+
+        protected void HabilitarArrasteJanela(Control controle)
+        {
+            controle.MouseDown += (s, e) =>
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    ReleaseCapture();
+                    SendMessage(Handle, 0xA1, 0x2, 0);
+                }
+            };
+        }
+
+        protected static void EscreverLogRichTextBox(RichTextBox rtb, EntradaLog e, Color corTextoBase)
+        {
+            if (rtb == null || rtb.IsDisposed) return;
+            rtb.SelectionStart = rtb.TextLength;
+            rtb.SelectionLength = 0;
+            rtb.SelectionColor = Color.Gray;
+            rtb.AppendText($"[{e.Hora}] ");
+            rtb.SelectionColor = e.Cor;
+            rtb.AppendText($"[{e.Tipo}] ");
+            rtb.SelectionColor = corTextoBase;
+            rtb.AppendText(e.Mensagem + Environment.NewLine);
+            rtb.ScrollToCaret();
+        }
+
+        // Barra compacta de troca de layout (visÃ­vel APENAS no modo ADM)
+        protected Panel CriarBarraSeletorTemaAdmin(out ComboBox combo, Color fundo, Color texto)
+        {
+            var bar = new Panel { Height = 32, BackColor = fundo, Visible = false };
+            var lbl = new Label { Text = "TESTE UI (ADM):", ForeColor = texto, Font = new Font("Segoe UI", 8F, FontStyle.Bold), AutoSize = true, Location = new Point(8, 9) };
+            var btnPrev = new Button { Text = "<", Size = new Size(28, 22), Location = new Point(108, 5), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(64, 72, 88), ForeColor = Color.White, Cursor = Cursors.Hand };
+            btnPrev.FlatAppearance.BorderSize = 0;
+
+            var cmb = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(140, 5), Size = new Size(218, 22), Font = new Font("Segoe UI", 8F) };
+            cmb.Items.AddRange(UiCatalogo.Nomes);
+            cmb.SelectedIndex = Controller.EstiloInterfaceIndex;
+
+            var btnNext = new Button { Text = ">", Size = new Size(28, 22), Location = new Point(362, 5), FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(64, 72, 88), ForeColor = Color.White, Cursor = Cursors.Hand };
+            btnNext.FlatAppearance.BorderSize = 0;
+
+            bool ignorar = false;
+            cmb.SelectedIndexChanged += (s, e) =>
+            {
+                if (ignorar || cmb.SelectedIndex < 0) return;
+                Controller.TrocarEstiloInterface(cmb.SelectedIndex);
+            };
+            btnPrev.Click += (s, e) =>
+            {
+                int novo = (Controller.EstiloInterfaceIndex - 1 + UiCatalogo.Nomes.Length) % UiCatalogo.Nomes.Length;
+                Controller.TrocarEstiloInterface(novo);
+            };
+            btnNext.Click += (s, e) =>
+            {
+                int novo = (Controller.EstiloInterfaceIndex + 1) % UiCatalogo.Nomes.Length;
+                Controller.TrocarEstiloInterface(novo);
+            };
+
+            bar.Tag = new Action<int>(idx =>
+            {
+                ignorar = true;
+                if (idx >= 0 && idx < cmb.Items.Count) cmb.SelectedIndex = idx;
+                ignorar = false;
+            });
+
+            bar.Controls.AddRange(new Control[] { lbl, btnPrev, cmb, btnNext });
+            combo = cmb;
+            return bar;
+        }
+
+        protected static void SincronizarBarraTema(Panel bar, EstadoSnapshot s)
+        {
+            if (bar == null) return;
+            bar.Visible = s.ModoAdmin;
+            if (bar.Tag is Action<int> setIdx) setIdx(s.EstiloInterfaceIndex);
+            bar.Enabled = !s.Ocupado;
+        }
+    }
+
+    // ============================================================
+    // CONTROLES GDI+ CUSTOMIZADOS (100% WINFORMS NATIVO - ZERO LIBS)
+    // ============================================================
+    public sealed class RoundedPanel : Panel
+    {
+        public int CornerRadius { get; set; } = 10;
+        public Color BorderColor { get; set; } = Color.FromArgb(215, 220, 230);
+        public Color FillColor { get; set; } = Color.White;
+        public int BorderThickness { get; set; } = 1;
+
+        public RoundedPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath path = CriarPathArredondado(rect, CornerRadius))
+            using (var brush = new SolidBrush(FillColor))
+            using (var pen = new Pen(BorderColor, BorderThickness))
+            {
+                e.Graphics.FillPath(brush, path);
+                if (BorderThickness > 0) e.Graphics.DrawPath(pen, path);
+            }
+        }
+
+        public static GraphicsPath CriarPathArredondado(Rectangle r, int radius)
+        {
+            int d = Math.Max(2, radius * 2);
+            var p = new GraphicsPath();
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+
+    public sealed class ChamferPanel : Panel
+    {
+        public int ChamferSize { get; set; } = 10;
+        public Color FillColor { get; set; } = Color.FromArgb(18, 25, 30);
+        public Color BorderColor { get; set; } = Color.FromArgb(46, 229, 157);
+
+        public ChamferPanel()
+        {
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.ResizeRedraw, true);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            int c = ChamferSize;
+            Point[] pts =
+            {
+                new Point(c, 0), new Point(Width - 1, 0),
+                new Point(Width - 1, Height - 1 - c), new Point(Width - 1 - c, Height - 1),
+                new Point(0, Height - 1), new Point(0, c)
+            };
+            using (var brush = new SolidBrush(FillColor))
+            using (var pen = new Pen(BorderColor, 1.5f))
+            {
+                e.Graphics.FillPolygon(brush, pts);
+                e.Graphics.DrawPolygon(pen, pts);
+            }
+        }
+    }
+
+    public sealed class LedIndicator : Control
+    {
+        private Color _ledColor = Color.LimeGreen;
+        public Color LedColor { get => _ledColor; set { _ledColor = value; Invalidate(); } }
+
+        public LedIndicator()
+        {
+            Size = new Size(12, 12);
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.SupportsTransparentBackColor, true);
+            BackColor = Color.Transparent;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var glow = new SolidBrush(Color.FromArgb(70, _ledColor)))
+            using (var core = new SolidBrush(_ledColor))
+            {
+                e.Graphics.FillEllipse(glow, 0, 0, Width - 1, Height - 1);
+                e.Graphics.FillEllipse(core, 2, 2, Width - 5, Height - 5);
+            }
+        }
+    }
+
+    public sealed class XpSegmentedProgressBar : Control
+    {
+        private int _val;
+        public int Value { get => _val; set { _val = Math.Max(0, Math.Min(100, value)); Invalidate(); } }
+        public bool Marquee { get; set; }
+
+        public XpSegmentedProgressBar()
+        {
+            Size = new Size(300, 18);
+            DoubleBuffered = true;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Color.White);
+            ControlPaint.DrawBorder3D(g, ClientRectangle, Border3DStyle.SunkenInner);
+            int innerW = Width - 6;
+            int fillW = Marquee ? innerW : (int)(innerW * (_val / 100.0));
+            for (int x = 3; x + 8 <= 3 + fillW; x += 10)
+            {
+                var r = new Rectangle(x, 3, 8, Height - 6);
+                using (var br = new LinearGradientBrush(r, Color.FromArgb(148, 240, 148), Color.FromArgb(32, 182, 32), LinearGradientMode.Vertical))
+                    g.FillRectangle(br, r);
+            }
+        }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiTaticoHudForm.cs =====
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiTaticoHudForm : BaseModManagerForm
+    {
+        private static readonly Color Neon = Color.FromArgb(62, 238, 162);
+        private static readonly Color Ambar = Color.FromArgb(255, 196, 62);
+        private static readonly Color Fundo = Color.FromArgb(10, 14, 17);
+
+        private Panel barraTema;
+        private ChamferPanel pnlAdm;
+        private LedIndicator ledPack, ledGraf, ledModo, ledJogo;
+        private Label lblPack, lblGraf, lblModo, lblJogo, lblCaminho, lblVer, lblAviso;
+        private Button btnAcesso, btnPasta, btnInst, btnHab, btnAtu, btnDesNoob, btnDesAll, btnPlay, btnKill;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private CheckBox chkLau, chkMod;
+        private ProgressBar prog;
+        private RichTextBox txtLog;
+        private bool _sync;
+
+        public UiTaticoHudForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+        }
+
+        private void Montar()
+        {
+            Text = "R.E.P.O. // TACTICAL HUD TERMINAL";
+            ClientSize = new Size(740, 580);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            BackColor = Fundo;
+            Font = new Font("Consolas", 8.75F);
+
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(18, 26, 30), Ambar);
+            barraTema.Dock = DockStyle.Top;
+
+            var pnlTop = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.FromArgb(14, 20, 24) };
+            var lT = new Label { Text = "> R.E.P.O. // MOD_SYS v" + AppConfig.VersaoApp, ForeColor = Neon, Font = new Font("Consolas", 11F, FontStyle.Bold), Location = new Point(14, 12), AutoSize = true };
+            btnInst = HudBtn("[UPD_EXE]", new Point(440, 9), new Size(88, 26), Color.FromArgb(26, 38, 44), Neon);
+            btnPasta = HudBtn("[DIR]", new Point(534, 9), new Size(64, 26), Color.FromArgb(26, 38, 44), Neon);
+            btnAcesso = HudBtn("[AUTH]", new Point(604, 9), new Size(120, 26), Color.FromArgb(40, 32, 18), Ambar);
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+            pnlTop.Controls.AddRange(new Control[] { lT, btnInst, btnPasta, btnAcesso });
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 22, BackColor = Color.FromArgb(145, 24, 24), ForeColor = Color.White, Font = new Font("Consolas", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            var body = new Panel { Dock = DockStyle.Fill, BackColor = Fundo };
+
+            // Painel LEDs de Telemetria
+            var pnlLed = new ChamferPanel { Location = new Point(14, 10), Size = new Size(712, 82), FillColor = Color.FromArgb(15, 22, 26), BorderColor = Neon };
+            ledPack = new LedIndicator { Location = new Point(16, 16) }; lblPack = new Label { Location = new Point(34, 14), Size = new Size(320, 18), ForeColor = Color.White, AutoEllipsis = true };
+            ledJogo = new LedIndicator { Location = new Point(366, 16) }; lblJogo = new Label { Location = new Point(384, 14), Size = new Size(310, 18), ForeColor = Color.White, AutoEllipsis = true };
+            ledGraf = new LedIndicator { Location = new Point(16, 38) }; lblGraf = new Label { Location = new Point(34, 36), Size = new Size(320, 18), ForeColor = Ambar, AutoEllipsis = true };
+            ledModo = new LedIndicator { Location = new Point(366, 38) }; lblModo = new Label { Location = new Point(384, 36), Size = new Size(310, 18), ForeColor = Color.Plum, AutoEllipsis = true };
+            lblCaminho = new Label { Location = new Point(16, 60), Size = new Size(430, 16), ForeColor = Color.Gray, Font = new Font("Consolas", 7.75F), AutoEllipsis = true };
+            lblVer = new Label { Location = new Point(450, 60), Size = new Size(248, 16), ForeColor = Neon, Font = new Font("Consolas", 7.75F), TextAlign = ContentAlignment.MiddleRight, AutoEllipsis = true };
+            pnlLed.Controls.AddRange(new Control[] { ledPack, lblPack, ledJogo, lblJogo, ledGraf, lblGraf, ledModo, lblModo, lblCaminho, lblVer });
+
+            // Comandos de Pacote + ExecuÃ§Ã£o
+            btnHab = HudBtn("[1] HABILITAR MODPACK", new Point(14, 102), new Size(230, 40), Color.FromArgb(16, 54, 38), Neon);
+            btnAtu = HudBtn("[2] BAIXAR / ATUALIZAR", new Point(255, 102), new Size(230, 40), Color.FromArgb(18, 44, 68), Color.Cyan);
+            btnPlay = HudBtn("[â–¶] LAUNCH R.E.P.O.", new Point(496, 102), new Size(230, 40), Color.FromArgb(24, 72, 42), Color.Lime);
+            btnDesNoob = HudBtn("[3] MODO PÃšBLICO / PESSOAL", new Point(14, 150), new Size(230, 36), Color.FromArgb(52, 38, 16), Ambar);
+            btnDesAll = HudBtn("[4] PURGE ALL (VANILLA)", new Point(255, 150), new Size(230, 36), Color.FromArgb(62, 22, 22), Color.Salmon);
+            btnKill = HudBtn("[X] TERMINATE R.E.P.O.", new Point(496, 150), new Size(230, 36), Color.FromArgb(72, 20, 20), Color.OrangeRed);
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+
+            // Modos lado a lado (GrÃ¡fico | Modo de Jogo)
+            var pnlGraf = new ChamferPanel { Location = new Point(14, 196), Size = new Size(348, 72), FillColor = Color.FromArgb(15, 22, 26), BorderColor = Ambar };
+            var lGt = new Label { Text = "GFX_PROFILE", ForeColor = Ambar, Location = new Point(12, 8), AutoSize = true };
+            btnGfDes = HudBtn("PERF", new Point(12, 30), new Size(102, 30), Color.FromArgb(24, 34, 40), Color.White);
+            btnGfOri = HudBtn("ORIG", new Point(122, 30), new Size(102, 30), Color.FromArgb(24, 34, 40), Color.White);
+            btnGfQua = HudBtn("QUAL", new Point(232, 30), new Size(102, 30), Color.FromArgb(24, 34, 40), Color.White);
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+            pnlGraf.Controls.AddRange(new Control[] { lGt, btnGfDes, btnGfOri, btnGfQua });
+
+            var pnlModo = new ChamferPanel { Location = new Point(378, 196), Size = new Size(348, 72), FillColor = Color.FromArgb(18, 18, 28), BorderColor = Color.MediumPurple };
+            var lMt = new Label { Text = "GAME_MODE (BETA/ADM)", ForeColor = Color.Plum, Location = new Point(12, 8), AutoSize = true };
+            btnMdEst = HudBtn("ESTÃVEL", new Point(12, 30), new Size(102, 30), Color.FromArgb(26, 30, 44), Color.White);
+            btnMdBet = HudBtn("BETA", new Point(122, 30), new Size(102, 30), Color.FromArgb(26, 30, 44), Color.White);
+            btnMdPub = HudBtn("PÃšBLICO", new Point(232, 30), new Size(102, 30), Color.FromArgb(26, 30, 44), Color.White);
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            pnlModo.Controls.AddRange(new Control[] { lMt, btnMdEst, btnMdBet, btnMdPub });
+
+            // Painel ADM TÃ¡tico
+            pnlAdm = new ChamferPanel { Location = new Point(14, 278), Size = new Size(712, 72), FillColor = Color.FromArgb(22, 20, 14), BorderColor = Ambar, Visible = false };
+            chkLau = new CheckBox { Text = "BYPASS_EXE_LOCK", ForeColor = Ambar, Location = new Point(14, 8), AutoSize = true };
+            chkMod = new CheckBox { Text = "BYPASS_MOD_UPD", ForeColor = Ambar, Location = new Point(176, 8), AutoSize = true };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+            btnSync = HudBtn("SIGN_SYNC", new Point(14, 34), new Size(136, 28), Color.FromArgb(44, 30, 68), Color.White);
+            btnWl = HudBtn("WHITELIST.CFG", new Point(158, 34), new Size(146, 28), Color.FromArgb(36, 42, 52), Color.White);
+            btnPubTxt = HudBtn("PUBLICO.TXT", new Point(312, 34), new Size(136, 28), Color.FromArgb(16, 56, 54), Neon);
+            btnPromover = HudBtn("GIT_PROMOTE BETA->STABLE", new Point(456, 34), new Size(242, 28), Color.FromArgb(18, 64, 42), Color.Lime);
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            pnlAdm.Controls.AddRange(new Control[] { chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+
+            prog = new ProgressBar { Location = new Point(14, 358), Size = new Size(712, 12) };
+            txtLog = new RichTextBox { Location = new Point(14, 378), Size = new Size(712, 118), ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.FromArgb(6, 10, 12), ForeColor = Neon, Font = new Font("Consolas", 8.5F) };
+
+            body.Controls.AddRange(new Control[] { pnlLed, btnHab, btnAtu, btnPlay, btnDesNoob, btnDesAll, btnKill, pnlGraf, pnlModo, pnlAdm, prog, txtLog });
+            Controls.AddRange(new Control[] { body, lblAviso, pnlTop, barraTema });
+        }
+
+        private Button HudBtn(string txt, Point p, Size sz, Color back, Color fore)
+        {
+            var b = new Button { Text = txt, Location = p, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = fore, Font = new Font("Consolas", 8.5F, FontStyle.Bold), Cursor = Cursors.Hand, Tag = back };
+            b.FlatAppearance.BorderColor = fore;
+            b.FlatAppearance.BorderSize = 1;
+            return b;
+        }
+
+        private void SetHud(Button b, bool on, bool active = false)
+        {
+            b.Enabled = on;
+            b.FlatAppearance.BorderSize = active ? 2 : 1;
+            b.FlatAppearance.BorderColor = active ? Color.Yellow : (on ? b.ForeColor : Color.DimGray);
+            if (b.Tag is Color c) b.BackColor = on ? c : Color.FromArgb(24, 28, 32);
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = "!! " + s.TextoAvisoMods;
+
+                ledPack.LedColor = s.MostrarAvisoMods ? Color.Red : (s.PluginsOk ? Neon : Color.OrangeRed);
+                ledJogo.LedColor = s.JogoAberto ? Color.Lime : (s.JogoAbrindo ? Ambar : Color.DimGray);
+                ledGraf.LedColor = s.ModoGraficoAtual == ModoGrafico.Misto ? Color.Red : Ambar;
+                ledModo.LedColor = s.ModoJogoAtual == ModoJogo.Beta ? Color.MediumOrchid : (s.ModoJogoAtual == ModoJogo.Publico ? Color.Cyan : Neon);
+
+                lblPack.Text = s.TextoStatusMod;
+                lblJogo.Text = s.JogoAberto ? "PROC: REPO.exe ONLINE" : (s.JogoAbrindo ? "PROC: STARTING..." : "PROC: OFFLINE");
+                lblGraf.Text = s.TextoGraficoAtual;
+                lblModo.Text = s.TextoModoJogoAtual;
+                lblCaminho.Text = s.TextoCaminhoJogo;
+                lblVer.Text = s.TextoStatusVersao;
+
+                btnAcesso.Text = "[" + s.TextoBtnAcesso.ToUpperInvariant() + "]"; SetHud(btnAcesso, !s.Ocupado);
+                SetHud(btnPasta, s.LiberarModBotoes);
+                btnInst.Text = s.InstaladorDesatualizado ? "[!UPD_EXE!]" : "[UPD_EXE]"; SetHud(btnInst, !s.Ocupado, s.InstaladorDesatualizado);
+
+                SetHud(btnHab, s.LiberarModBotoes);
+                SetHud(btnAtu, s.LiberarModBotoes);
+                SetHud(btnDesNoob, s.LiberarModBotoes);
+                SetHud(btnDesAll, s.LiberarModBotoes);
+                SetHud(btnPlay, s.PodeAbrirJogo);
+                SetHud(btnKill, s.PodeFecharJogo);
+
+                SetHud(btnGfDes, (s.PodeTrocarGrafico && s.DispDesempenho) || (s.ModoGraficoAtual == ModoGrafico.Desempenho && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Desempenho);
+                SetHud(btnGfOri, s.PodeTrocarGrafico || (s.ModoGraficoAtual == ModoGrafico.Original && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Original);
+                SetHud(btnGfQua, (s.PodeTrocarGrafico && s.DispQualidade) || (s.ModoGraficoAtual == ModoGrafico.Qualidade && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Qualidade);
+
+                btnMdPub.Visible = s.ModoAdmin;
+                SetHud(btnMdEst, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Estavel && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Estavel);
+                SetHud(btnMdBet, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Beta && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Beta);
+                SetHud(btnMdPub, s.ModoAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Publico && !s.Ocupado)), s.ModoAdmin && s.ModoJogoAtual == ModoJogo.Publico);
+
+                pnlAdm.Visible = s.ModoAdmin;
+                prog.Top = s.ModoAdmin ? 358 : 280;
+                txtLog.Top = prog.Top + 20;
+                txtLog.Height = (s.ModoAdmin ? 120 : 198);
+
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                SetHud(btnSync, s.LiberarModBotoes && s.ModoAdmin);
+                SetHud(btnWl, !s.Ocupado && s.ModoAdmin);
+                SetHud(btnPubTxt, !s.Ocupado && s.ModoAdmin);
+                SetHud(btnPromover, !s.Ocupado && s.ModoAdmin);
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Neon);
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int v, ProgressBarStyle st) { prog.Style = st; if (st == ProgressBarStyle.Continuous) prog.Value = v; }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiWindowsXpForm.cs =====
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiWindowsXpForm : BaseModManagerForm
+    {
+        private Panel pnlTitleBar, barraTema;
+        private TabControl tabs;
+        private TabPage tabInicio, tabModos, tabLog, tabAdmin;
+        private Label lblCaminho, lblStatusMod, lblStatusVer, lblStatusBak, lblStatusAdm, lblAviso;
+        private Label lblGrafInfo, lblModoInfo;
+        private Button btnAcesso, btnPasta, btnInst, btnHab, btnAtu, btnDesNoob, btnDesAll, btnPlay, btnKill;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private CheckBox chkLau, chkMod;
+        private XpSegmentedProgressBar xpProg;
+        private RichTextBox txtLog;
+        private bool _sync;
+
+        public UiWindowsXpForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+        }
+
+        private void Montar()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ClientSize = new Size(610, 505);
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(236, 233, 216); // XP Luna clÃ¡ssico
+            Font = new Font("Tahoma", 8.25F);
+            Padding = new Padding(3);
+
+            Paint += (s, e) =>
+            {
+                using (var pen = new Pen(Color.FromArgb(0, 84, 227), 3))
+                    e.Graphics.DrawRectangle(pen, 1, 1, Width - 3, Height - 3);
+            };
+
+            // Barra de tÃ­tulo Luna azul com gradiente
+            pnlTitleBar = new Panel { Dock = DockStyle.Top, Height = 30 };
+            pnlTitleBar.Paint += (s, e) =>
+            {
+                using (var br = new LinearGradientBrush(pnlTitleBar.ClientRectangle, Color.FromArgb(0, 88, 238), Color.FromArgb(53, 147, 255), LinearGradientMode.Vertical))
+                    e.Graphics.FillRectangle(br, pnlTitleBar.ClientRectangle);
+            };
+            HabilitarArrasteJanela(pnlTitleBar);
+
+            var lblTitle = new Label { Text = "R.E.P.O. Mod Manager â€” EdiÃ§Ã£o Windows XP v" + AppConfig.VersaoApp, ForeColor = Color.White, BackColor = Color.Transparent, Font = new Font("Trebuchet MS", 9.5F, FontStyle.Bold), AutoSize = true, Location = new Point(10, 6) };
+            HabilitarArrasteJanela(lblTitle);
+
+            var btnMin = CriarBotaoXp("_", new Point(548, 4), new Size(22, 22), Color.FromArgb(30, 108, 240), Color.White);
+            btnMin.Click += (s, e) => WindowState = FormWindowState.Minimized;
+            var btnClose = CriarBotaoXp("X", new Point(574, 4), new Size(22, 22), Color.FromArgb(214, 65, 42), Color.White);
+            btnClose.Click += (s, e) => Close();
+
+            pnlTitleBar.Controls.AddRange(new Control[] { lblTitle, btnMin, btnClose });
+
+            // Barra ADM de troca de estilo
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(218, 214, 196), Color.FromArgb(0, 51, 153));
+            barraTema.Dock = DockStyle.Top;
+
+            // Faixa de caminho e botÃ£o ADM
+            var pnlSub = new Panel { Dock = DockStyle.Top, Height = 34, BackColor = Color.FromArgb(236, 233, 216) };
+            lblCaminho = new Label { Location = new Point(10, 9), Size = new Size(375, 18), AutoEllipsis = true, ForeColor = Color.FromArgb(40, 40, 40) };
+            btnPasta = new Button { Text = "Pasta...", Location = new Point(392, 5), Size = new Size(76, 23), UseVisualStyleBackColor = true };
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            btnAcesso = new Button { Text = "ADM / Beta", Location = new Point(474, 5), Size = new Size(118, 23), UseVisualStyleBackColor = true };
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+            pnlSub.Controls.AddRange(new Control[] { lblCaminho, btnPasta, btnAcesso });
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 22, BackColor = Color.FromArgb(255, 244, 190), ForeColor = Color.DarkRed, Font = new Font("Tahoma", 8.25F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            // Abas clÃ¡ssicas estilo XP
+            tabs = new TabControl { Location = new Point(10, 100), Size = new Size(584, 336), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom };
+            tabInicio = new TabPage("InÃ­cio") { BackColor = Color.FromArgb(245, 244, 238) };
+            tabModos = new TabPage("GrÃ¡fico e Modo de Jogo") { BackColor = Color.FromArgb(245, 244, 238) };
+            tabLog = new TabPage("Registro (Log)") { BackColor = Color.FromArgb(245, 244, 238) };
+            tabAdmin = new TabPage("Administrador") { BackColor = Color.FromArgb(245, 244, 238) };
+
+            // --- ABA INÃCIO ---
+            var grpStatus = new GroupBox { Text = "Status do Sistema", Location = new Point(10, 10), Size = new Size(554, 108) };
+            lblStatusMod = new Label { Location = new Point(12, 20), AutoSize = true, Font = new Font("Tahoma", 8.5F, FontStyle.Bold) };
+            lblStatusVer = new Label { Location = new Point(12, 42), AutoSize = true };
+            lblStatusBak = new Label { Location = new Point(12, 62), AutoSize = true, ForeColor = Color.DimGray };
+            lblStatusAdm = new Label { Location = new Point(12, 82), AutoSize = true, Font = new Font("Tahoma", 8.25F, FontStyle.Bold) };
+            grpStatus.Controls.AddRange(new Control[] { lblStatusMod, lblStatusVer, lblStatusBak, lblStatusAdm });
+
+            var grpAcoes = new GroupBox { Text = "Gerenciar Pacote de Mods", Location = new Point(10, 126), Size = new Size(554, 122) };
+            btnHab = new Button { Text = "Habilitar ModPack", Location = new Point(12, 22), Size = new Size(258, 40), UseVisualStyleBackColor = true, Font = new Font("Tahoma", 8.25F, FontStyle.Bold) };
+            btnAtu = new Button { Text = "Baixar / Atualizar", Location = new Point(282, 22), Size = new Size(258, 40), UseVisualStyleBackColor = true, Font = new Font("Tahoma", 8.25F, FontStyle.Bold) };
+            btnDesNoob = new Button { Text = "Desabilitar sÃ³ ModPack", Location = new Point(12, 70), Size = new Size(258, 40), UseVisualStyleBackColor = true };
+            btnDesAll = new Button { Text = "Desabilitar TODOS os Mods (Original)", Location = new Point(282, 70), Size = new Size(258, 40), UseVisualStyleBackColor = true };
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+            grpAcoes.Controls.AddRange(new Control[] { btnHab, btnAtu, btnDesNoob, btnDesAll });
+
+            btnInst = new Button { Text = "Atualizar Instalador", Location = new Point(10, 258), Size = new Size(180, 34), UseVisualStyleBackColor = true };
+            btnPlay = new Button { Text = "Abrir R.E.P.O. (Steam)", Location = new Point(200, 258), Size = new Size(230, 34), UseVisualStyleBackColor = true, Font = new Font("Tahoma", 8.5F, FontStyle.Bold) };
+            btnKill = new Button { Text = "Fechar R.E.P.O.", Location = new Point(438, 258), Size = new Size(126, 34), UseVisualStyleBackColor = true };
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+
+            tabInicio.Controls.AddRange(new Control[] { grpStatus, grpAcoes, btnInst, btnPlay, btnKill });
+
+            // --- ABA MODOS ---
+            var grpGraf = new GroupBox { Text = "Modo GrÃ¡fico do Jogo", Location = new Point(10, 10), Size = new Size(554, 126) };
+            lblGrafInfo = new Label { Location = new Point(12, 20), Size = new Size(528, 32), ForeColor = Color.FromArgb(0, 51, 153), Font = new Font("Tahoma", 8.25F, FontStyle.Bold) };
+            btnGfDes = new Button { Text = "DESEMPENHO", Location = new Point(12, 62), Size = new Size(168, 46), UseVisualStyleBackColor = true };
+            btnGfOri = new Button { Text = "ORIGINAL", Location = new Point(192, 62), Size = new Size(168, 46), UseVisualStyleBackColor = true };
+            btnGfQua = new Button { Text = "QUALIDADE", Location = new Point(372, 62), Size = new Size(168, 46), UseVisualStyleBackColor = true };
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+            grpGraf.Controls.AddRange(new Control[] { lblGrafInfo, btnGfDes, btnGfOri, btnGfQua });
+
+            var grpModo = new GroupBox { Text = "Modo de Jogo (EstÃ¡vel / Beta / PÃºblico)", Location = new Point(10, 146), Size = new Size(554, 134) };
+            lblModoInfo = new Label { Location = new Point(12, 22), Size = new Size(528, 36), ForeColor = Color.FromArgb(80, 30, 140), Font = new Font("Tahoma", 8.25F, FontStyle.Bold) };
+            btnMdEst = new Button { Text = "ESTÃVEL\n(Oficial)", Location = new Point(12, 66), Size = new Size(168, 50), UseVisualStyleBackColor = true };
+            btnMdBet = new Button { Text = "BETA\n(Testes)", Location = new Point(192, 66), Size = new Size(168, 50), UseVisualStyleBackColor = true };
+            btnMdPub = new Button { Text = "PÃšBLICO\n(SÃ³ Publico.txt)", Location = new Point(372, 66), Size = new Size(168, 50), UseVisualStyleBackColor = true };
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            grpModo.Controls.AddRange(new Control[] { lblModoInfo, btnMdEst, btnMdBet, btnMdPub });
+
+            tabModos.Controls.AddRange(new Control[] { grpGraf, grpModo });
+
+            // --- ABA LOG ---
+            txtLog = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BackColor = Color.White, ForeColor = Color.Black, Font = new Font("Lucida Console", 8.5F), BorderStyle = BorderStyle.Fixed3D };
+            tabLog.Controls.Add(txtLog);
+
+            // --- ABA ADMIN ---
+            var grpAdm = new GroupBox { Text = "Ferramentas de Host (ADM)", Location = new Point(10, 10), Size = new Size(554, 260) };
+            chkLau = new CheckBox { Text = "Ignorar trava de atualizaÃ§Ã£o do launcher", Location = new Point(14, 26), AutoSize = true };
+            chkMod = new CheckBox { Text = "Ignorar aviso/update dos mods", Location = new Point(280, 26), AutoSize = true };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+
+            btnSync = new Button { Text = "Carimbar net_sync.dat", Location = new Point(14, 62), Size = new Size(168, 46), UseVisualStyleBackColor = true };
+            btnWl = new Button { Text = "Abrir ModsPermitidos.cfg", Location = new Point(192, 62), Size = new Size(168, 46), UseVisualStyleBackColor = true };
+            btnPubTxt = new Button { Text = "Abrir Publico.txt", Location = new Point(370, 62), Size = new Size(168, 46), UseVisualStyleBackColor = true };
+            btnPromover = new Button { Text = "Promover Beta -> EstÃ¡vel (Git Commit & Push)", Location = new Point(14, 122), Size = new Size(524, 44), UseVisualStyleBackColor = true, Font = new Font("Tahoma", 8.5F, FontStyle.Bold) };
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            grpAdm.Controls.AddRange(new Control[] { chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+            tabAdmin.Controls.Add(grpAdm);
+
+            tabs.TabPages.AddRange(new[] { tabInicio, tabModos, tabLog });
+
+            // RodapÃ© XP com barra de progresso verde segmentada
+            var pnlFoot = new Panel { Dock = DockStyle.Bottom, Height = 32, BackColor = Color.FromArgb(236, 233, 216) };
+            xpProg = new XpSegmentedProgressBar { Location = new Point(10, 6), Size = new Size(584, 18) };
+            pnlFoot.Controls.Add(xpProg);
+
+            Controls.Add(tabs);
+            Controls.Add(lblAviso);
+            Controls.Add(pnlSub);
+            Controls.Add(barraTema);
+            Controls.Add(pnlTitleBar);
+            Controls.Add(pnlFoot);
+        }
+
+        private Button CriarBotaoXp(string text, Point loc, Size sz, Color back, Color fore)
+        {
+            var b = new Button { Text = text, Location = loc, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = back, ForeColor = fore, Font = new Font("Tahoma", 8F, FontStyle.Bold) };
+            b.FlatAppearance.BorderColor = Color.White;
+            b.FlatAppearance.BorderSize = 1;
+            return b;
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                tabs.Top = s.ModoAdmin ? (s.MostrarAvisoMods ? 124 : 102) : (s.MostrarAvisoMods ? 92 : 70);
+                tabs.Height = ClientSize.Height - tabs.Top - 38;
+
+                bool temAbaAdm = tabs.TabPages.Contains(tabAdmin);
+                if (s.ModoAdmin && !temAbaAdm) tabs.TabPages.Add(tabAdmin);
+                else if (!s.ModoAdmin && temAbaAdm) tabs.TabPages.Remove(tabAdmin);
+
+                lblCaminho.Text = s.TextoCaminhoJogo;
+                btnAcesso.Text = s.TextoBtnAcesso; btnAcesso.Enabled = !s.Ocupado;
+                btnPasta.Enabled = s.LiberarModBotoes;
+
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = s.TextoAvisoMods;
+                lblStatusMod.Text = s.TextoStatusMod; lblStatusMod.ForeColor = s.CorStatusMod;
+                lblStatusVer.Text = s.TextoStatusVersao; lblStatusVer.ForeColor = s.CorStatusVersao;
+                lblStatusBak.Text = s.TextoStatusBackup;
+                lblStatusAdm.Visible = s.ModoAdmin; lblStatusAdm.Text = s.TextoStatusServidor; lblStatusAdm.ForeColor = s.CorStatusServidor;
+
+                btnHab.Text = s.TextoBtnHabilitar.Replace("\n", " - "); btnHab.Enabled = s.LiberarModBotoes;
+                btnAtu.Text = s.TextoBtnAtualizar.Replace("\n", " - "); btnAtu.Enabled = s.LiberarModBotoes;
+                btnDesNoob.Text = s.TextoBtnDesabilitarNoob.Replace("\n", " - "); btnDesNoob.Enabled = s.LiberarModBotoes;
+                btnDesAll.Enabled = s.LiberarModBotoes;
+                btnInst.Text = s.TextoBtnInstalador; btnInst.Enabled = !s.Ocupado;
+                btnInst.ForeColor = s.InstaladorDesatualizado ? Color.Red : Color.Black;
+                btnPlay.Text = s.TextoBtnAbrirJogo; btnPlay.Enabled = s.PodeAbrirJogo;
+                btnKill.Text = s.TextoBtnFecharJogo; btnKill.Enabled = s.PodeFecharJogo;
+
+                lblGrafInfo.Text = s.TextoGraficoAtual + "\n" + s.TextoGraficoDica;
+                btnGfDes.Text = (s.ModoGraficoAtual == ModoGrafico.Desempenho ? "[ATIVO] " : "") + "DESEMPENHO";
+                btnGfOri.Text = (s.ModoGraficoAtual == ModoGrafico.Original ? "[ATIVO] " : "") + "ORIGINAL";
+                btnGfQua.Text = (s.ModoGraficoAtual == ModoGrafico.Qualidade ? "[ATIVO] " : "") + "QUALIDADE";
+                btnGfDes.Enabled = s.PodeTrocarGrafico && s.DispDesempenho;
+                btnGfOri.Enabled = s.PodeTrocarGrafico;
+                btnGfQua.Enabled = s.PodeTrocarGrafico && s.DispQualidade;
+
+                lblModoInfo.Text = s.ModoBetaOuAdmin ? (s.TextoModoJogoAtual + "\n" + s.TextoModoJogoDica) : "FaÃ§a login como Beta ou ADM para alterar o Modo de Jogo.";
+                btnMdEst.Text = (s.ModoJogoAtual == ModoJogo.Estavel ? "[ATIVO]\n" : "") + "ESTÃVEL";
+                btnMdBet.Text = (s.ModoJogoAtual == ModoJogo.Beta ? "[ATIVO]\n" : "") + "BETA";
+                btnMdPub.Text = (s.ModoJogoAtual == ModoJogo.Publico ? "[ATIVO]\n" : "") + "PÃšBLICO";
+                btnMdEst.Enabled = s.ModoBetaOuAdmin && s.PodeTrocarModoJogo;
+                btnMdBet.Enabled = s.ModoBetaOuAdmin && s.PodeTrocarModoJogo;
+                btnMdPub.Visible = s.ModoAdmin;
+                btnMdPub.Enabled = s.ModoAdmin && s.PodeTrocarModoJogo;
+
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnSync.Enabled = s.LiberarModBotoes && s.ModoAdmin;
+                btnWl.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnPubTxt.Enabled = !s.Ocupado && s.ModoAdmin;
+                btnPromover.Enabled = !s.Ocupado && s.ModoAdmin;
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Color.Black);
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int valor, ProgressBarStyle estilo)
+        {
+            xpProg.Marquee = estilo == ProgressBarStyle.Marquee;
+            xpProg.Value = valor;
+        }
+    }
+}
+
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\Interfaces\UiWizardPassosForm.cs =====
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    public sealed class UiWizardPassosForm : BaseModManagerForm
+    {
+        private Panel barraTema, pnlLogWrap, pnlAdmCard;
+        private Label lblCaminho, lblStatus, lblVersao, lblAviso;
+        private Button btnAcesso, btnPasta, btnInst, btnHab, btnAtu, btnDesNoob, btnDesAll;
+        private Button btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub, btnPlay, btnKill, btnToggleLog;
+        private Button btnSync, btnWl, btnPubTxt, btnPromover;
+        private CheckBox chkLau, chkMod;
+        private ProgressBar prog;
+        private RichTextBox txtLog;
+        private bool _logAberto, _sync;
+
+        public UiWizardPassosForm(ModManagerController controller) : base(controller)
+        {
+            Montar();
+        }
+
+        private void Montar()
+        {
+            Text = "R.E.P.O. â€” Assistente em Passos";
+            ClientSize = new Size(600, 620);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+            BackColor = Color.FromArgb(240, 242, 246);
+            Font = new Font("Segoe UI", 9F);
+
+            barraTema = CriarBarraSeletorTemaAdmin(out _, Color.FromArgb(34, 40, 54), Color.Gold);
+            barraTema.Dock = DockStyle.Top;
+
+            lblAviso = new Label { Dock = DockStyle.Top, Height = 24, BackColor = Color.FromArgb(204, 48, 38), ForeColor = Color.White, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter, Visible = false };
+
+            var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = BackColor };
+
+            // PASSO 01 â€” Pasta & Status
+            var c1 = CriarPassoCard("01", "PASTA E STATUS", Color.FromArgb(46, 110, 198), 14, 96);
+            lblStatus = new Label { Location = new Point(62, 30), Size = new Size(370, 20), Font = new Font("Segoe UI", 9.5F, FontStyle.Bold), AutoEllipsis = true };
+            lblVersao = new Label { Location = new Point(62, 52), Size = new Size(370, 18), ForeColor = Color.DimGray, Font = new Font("Segoe UI", 8.25F), AutoEllipsis = true };
+            lblCaminho = new Label { Location = new Point(62, 72), Size = new Size(370, 16), ForeColor = Color.Gray, Font = new Font("Segoe UI", 7.75F), AutoEllipsis = true };
+            btnPasta = Btn("Alterar Pasta", new Point(442, 14), new Size(106, 26), Color.FromArgb(62, 72, 92));
+            btnAcesso = Btn("ADM / Beta", new Point(442, 46), new Size(106, 26), Color.FromArgb(98, 62, 152));
+            btnInst = Btn("v" + AppConfig.VersaoApp, new Point(442, 74), new Size(106, 18), Color.FromArgb(88, 98, 118));
+            btnPasta.Click += async (s, e) => await Controller.SelecionarPastaManualAsync(this);
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+            c1.Controls.AddRange(new Control[] { lblStatus, lblVersao, lblCaminho, btnPasta, btnAcesso, btnInst });
+
+            // PASSO 02 â€” Gerenciar Mods
+            var c2 = CriarPassoCard("02", "INSTALAR, ATUALIZAR OU DESATIVAR", Color.FromArgb(32, 146, 84), 120, 108);
+            btnHab = Btn("Habilitar ModPack", new Point(62, 32), new Size(236, 32), Color.FromArgb(32, 146, 84));
+            btnAtu = Btn("Baixar / Atualizar", new Point(308, 32), new Size(236, 32), Color.FromArgb(37, 110, 196));
+            btnDesNoob = Btn("Desabilitar sÃ³ ModPack", new Point(62, 70), new Size(236, 28), Color.FromArgb(196, 118, 28));
+            btnDesAll = Btn("Jogo Original (Sem Mods)", new Point(308, 70), new Size(236, 28), Color.FromArgb(186, 56, 54));
+            btnHab.Click += async (s, e) => await Controller.HabilitarModsAsync(this);
+            btnAtu.Click += async (s, e) => await Controller.VerificarEAtualizarAsync(this);
+            btnDesNoob.Click += async (s, e) => await Controller.DesabilitarApenasNoobSupremoAsync(this);
+            btnDesAll.Click += async (s, e) => await Controller.DesabilitarTodosModsAsync(this);
+            c2.Controls.AddRange(new Control[] { btnHab, btnAtu, btnDesNoob, btnDesAll });
+
+            // PASSO 03 â€” GrÃ¡fico & Modo de Jogo
+            var c3 = CriarPassoCard("03", "ESCOLHER GRÃFICO E MODO DE JOGO", Color.FromArgb(132, 68, 178), 238, 116);
+            btnGfDes = Btn("Desempenho", new Point(62, 34), new Size(156, 32), Color.FromArgb(14, 148, 150));
+            btnGfOri = Btn("Original", new Point(226, 34), new Size(156, 32), Color.FromArgb(84, 100, 124));
+            btnGfQua = Btn("Qualidade", new Point(390, 34), new Size(156, 32), Color.FromArgb(142, 68, 173));
+            btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
+            btnGfOri.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Original);
+            btnGfQua.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Qualidade);
+
+            btnMdEst = Btn("EstÃ¡vel", new Point(62, 74), new Size(156, 32), Color.FromArgb(34, 126, 168));
+            btnMdBet = Btn("Beta", new Point(226, 74), new Size(156, 32), Color.FromArgb(124, 68, 186));
+            btnMdPub = Btn("PÃºblico (ADM)", new Point(390, 74), new Size(156, 32), Color.FromArgb(20, 125, 118));
+            btnMdEst.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Estavel);
+            btnMdBet.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Beta);
+            btnMdPub.Click += async (s, e) => await Controller.SelecionarModoJogoAsync(this, ModoJogo.Publico);
+            c3.Controls.AddRange(new Control[] { btnGfDes, btnGfOri, btnGfQua, btnMdEst, btnMdBet, btnMdPub });
+
+            // PASSO 04 â€” Abrir o Jogo
+            var c4 = CriarPassoCard("04", "ABRIR O R.E.P.O.", Color.FromArgb(40, 46, 60), 364, 88);
+            btnPlay = Btn("â–¶  Abrir R.E.P.O. pela Steam", new Point(62, 34), new Size(276, 40), Color.FromArgb(34, 139, 76), new Font("Segoe UI", 9.5F, FontStyle.Bold));
+            btnKill = Btn("Fechar Jogo", new Point(346, 34), new Size(106, 40), Color.FromArgb(172, 46, 46));
+            btnToggleLog = Btn("Log â–¾", new Point(460, 34), new Size(86, 40), Color.FromArgb(72, 82, 102));
+            btnPlay.Click += async (s, e) => await Controller.AbrirJogoSteamAsync();
+            btnKill.Click += (s, e) => Controller.FecharJogo();
+            btnToggleLog.Click += (s, e) => { _logAberto = !_logAberto; pnlLogWrap.Visible = _logAberto; btnToggleLog.Text = _logAberto ? "Log â–´" : "Log â–¾"; };
+            c4.Controls.AddRange(new Control[] { btnPlay, btnKill, btnToggleLog });
+
+            // Card Extra ADM
+            pnlAdmCard = CriarPassoCard("ADM", "PAINEL ADMINISTRADOR", Color.FromArgb(196, 134, 24), 462, 114);
+            pnlAdmCard.Visible = false;
+            chkLau = new CheckBox { Text = "Ignorar launcher", Location = new Point(62, 30), AutoSize = true, Font = new Font("Segoe UI", 8.25F) };
+            chkMod = new CheckBox { Text = "Ignorar mods", Location = new Point(196, 30), AutoSize = true, Font = new Font("Segoe UI", 8.25F) };
+            chkLau.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateLauncher(chkLau.Checked); };
+            chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
+            btnSync = Btn("Carimbar Sync", new Point(62, 54), new Size(116, 26), Color.FromArgb(108, 72, 168));
+            btnWl = Btn("ModsPermitidos", new Point(184, 54), new Size(122, 26), Color.FromArgb(84, 96, 114));
+            btnPubTxt = Btn("Publico.txt", new Point(312, 54), new Size(96, 26), Color.FromArgb(20, 125, 118));
+            btnPromover = Btn("Promover Beta -> EstÃ¡vel", new Point(414, 54), new Size(134, 26), Color.FromArgb(24, 134, 92));
+            btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
+            btnWl.Click += (s, e) => Controller.AbrirEditarWhitelistHost();
+            btnPubTxt.Click += (s, e) => Controller.AbrirEditarListaPublico();
+            btnPromover.Click += async (s, e) => await Controller.PromoverBetaParaEstavelGitAsync(this);
+            pnlAdmCard.Controls.AddRange(new Control[] { chkLau, chkMod, btnSync, btnWl, btnPubTxt, btnPromover });
+
+            scroll.Controls.AddRange(new Control[] { c1, c2, c3, c4, pnlAdmCard });
+
+            pnlLogWrap = new Panel { Dock = DockStyle.Bottom, Height = 128, Padding = new Padding(16, 4, 16, 8), BackColor = BackColor, Visible = false };
+            txtLog = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, BackColor = Color.FromArgb(24, 27, 32), ForeColor = Color.Gainsboro, Font = new Font("Consolas", 8.5F) };
+            pnlLogWrap.Controls.Add(txtLog);
+
+            var pnlProg = new Panel { Dock = DockStyle.Bottom, Height = 20, Padding = new Padding(16, 2, 16, 6), BackColor = BackColor };
+            prog = new ProgressBar { Dock = DockStyle.Fill };
+            pnlProg.Controls.Add(prog);
+
+            Controls.AddRange(new Control[] { scroll, pnlLogWrap, pnlProg, lblAviso, barraTema });
+        }
+
+        private Panel CriarPassoCard(string numero, string titulo, Color faixa, int top, int height)
+        {
+            var card = new Panel { Location = new Point(16, top), Size = new Size(560, height), BackColor = Color.White, BorderStyle = BorderStyle.FixedSingle };
+            var strip = new Panel { Dock = DockStyle.Left, Width = 48, BackColor = faixa };
+            var lblN = new Label { Text = numero, Dock = DockStyle.Fill, ForeColor = Color.White, Font = new Font("Segoe UI", 11.5F, FontStyle.Bold), TextAlign = ContentAlignment.MiddleCenter };
+            strip.Controls.Add(lblN);
+            var lblT = new Label { Text = titulo, Location = new Point(62, 8), AutoSize = true, ForeColor = faixa, Font = new Font("Segoe UI", 8.25F, FontStyle.Bold) };
+            card.Controls.Add(strip);
+            card.Controls.Add(lblT);
+            return card;
+        }
+
+        private Button Btn(string txt, Point p, Size sz, Color cor, Font f = null)
+        {
+            var b = new Button { Text = txt, Location = p, Size = sz, FlatStyle = FlatStyle.Flat, BackColor = cor, ForeColor = Color.White, Font = f ?? new Font("Segoe UI", 8.25F, FontStyle.Bold), Cursor = Cursors.Hand, Tag = cor };
+            b.FlatAppearance.BorderSize = 0;
+            return b;
+        }
+
+        private void SetBtn(Button b, bool on, bool active = false)
+        {
+            b.Enabled = on;
+            b.FlatAppearance.BorderSize = active ? 3 : 0;
+            b.FlatAppearance.BorderColor = Color.Gold;
+            if (b.Tag is Color c) b.BackColor = on ? c : Color.FromArgb(168, 173, 182);
+        }
+
+        protected override void AplicarEstado(EstadoSnapshot s)
+        {
+            _sync = true;
+            try
+            {
+                SincronizarBarraTema(barraTema, s);
+                lblAviso.Visible = s.MostrarAvisoMods; lblAviso.Text = s.TextoAvisoMods;
+                lblStatus.Text = s.TextoStatusMod; lblStatus.ForeColor = s.CorStatusMod;
+                lblVersao.Text = s.TextoStatusVersao;
+                lblCaminho.Text = s.TextoCaminhoJogo;
+
+                btnAcesso.Text = s.TextoBtnAcesso; SetBtn(btnAcesso, !s.Ocupado);
+                SetBtn(btnPasta, s.LiberarModBotoes);
+                btnInst.Text = s.InstaladorDesatualizado ? "ATUALIZAR!" : "v" + s.VersaoApp;
+                btnInst.Tag = s.InstaladorDesatualizado ? Color.FromArgb(204, 48, 38) : Color.FromArgb(88, 98, 118);
+                SetBtn(btnInst, !s.Ocupado);
+
+                SetBtn(btnHab, s.LiberarModBotoes);
+                SetBtn(btnAtu, s.LiberarModBotoes);
+                btnDesNoob.Text = s.ModoAdmin ? "Ativar Modo PÃºblico" : "Desabilitar sÃ³ ModPack";
+                SetBtn(btnDesNoob, s.LiberarModBotoes);
+                SetBtn(btnDesAll, s.LiberarModBotoes);
+
+                SetBtn(btnGfDes, (s.PodeTrocarGrafico && s.DispDesempenho) || (s.ModoGraficoAtual == ModoGrafico.Desempenho && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Desempenho);
+                SetBtn(btnGfOri, s.PodeTrocarGrafico || (s.ModoGraficoAtual == ModoGrafico.Original && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Original);
+                SetBtn(btnGfQua, (s.PodeTrocarGrafico && s.DispQualidade) || (s.ModoGraficoAtual == ModoGrafico.Qualidade && !s.Ocupado), s.ModoGraficoAtual == ModoGrafico.Qualidade);
+
+                btnMdEst.Visible = s.ModoBetaOuAdmin;
+                btnMdBet.Visible = s.ModoBetaOuAdmin;
+                btnMdPub.Visible = s.ModoAdmin;
+                SetBtn(btnMdEst, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Estavel && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Estavel);
+                SetBtn(btnMdBet, s.ModoBetaOuAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Beta && !s.Ocupado)), s.ModoBetaOuAdmin && s.ModoJogoAtual == ModoJogo.Beta);
+                SetBtn(btnMdPub, s.ModoAdmin && (s.PodeTrocarModoJogo || (s.ModoJogoAtual == ModoJogo.Publico && !s.Ocupado)), s.ModoAdmin && s.ModoJogoAtual == ModoJogo.Publico);
+
+                btnPlay.Text = "â–¶  " + s.TextoBtnAbrirJogo; SetBtn(btnPlay, s.PodeAbrirJogo);
+                SetBtn(btnKill, s.PodeFecharJogo);
+
+                pnlAdmCard.Visible = s.ModoAdmin;
+                chkLau.Checked = s.IgnorarUpdateLauncher; chkLau.Enabled = !s.Ocupado && s.ModoAdmin;
+                chkMod.Checked = s.IgnorarUpdateMods; chkMod.Enabled = !s.Ocupado && s.ModoAdmin;
+                SetBtn(btnSync, s.LiberarModBotoes && s.ModoAdmin);
+                SetBtn(btnWl, !s.Ocupado && s.ModoAdmin);
+                SetBtn(btnPubTxt, !s.Ocupado && s.ModoAdmin);
+                SetBtn(btnPromover, !s.Ocupado && s.ModoAdmin);
+            }
+            finally { _sync = false; }
+        }
+
+        protected override void AnexarLog(EntradaLog e) => EscreverLogRichTextBox(txtLog, e, Color.Gainsboro);
+        protected override void LimparLogUi() => txtLog.Clear();
+        protected override void AtualizarProgresso(int v, ProgressBarStyle st) { prog.Style = st; if (st == ProgressBarStyle.Continuous) prog.Value = v; }
+    }
+}
+

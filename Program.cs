@@ -17,11 +17,15 @@ namespace RepoModManager
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm(args));
+
+            using (var controller = new ModManagerController(args))
+            {
+                Application.Run(new UiModernoSidebarForm(controller));
+            }
         }
     }
 
-    internal enum TipoAcesso
+    public enum TipoAcesso
     {
         Nenhum,
         Beta,
@@ -50,10 +54,13 @@ namespace RepoModManager
 
         public const string SteamAppId = "3241660";
         public const string PastaBepInEx = "BepInEx";
+        public const string PastaNoobSupremo = "NoobSupremo";
         public const string PastaAdmin = "Admin";
         public const string PastaCheckPublic = "Check Public";
-        public const string PastaCheckPublicPrivado = "Privado";
+        public const string PastaCheckPublicPrivado = "Privado"; // Legado (mantido só para migração segura)
+        public const string PastaModsPrivados = "_Mods_Privados";
         public const string ArquivoListaPublico = "Publico.txt";
+        public const string ArquivoEstado = "estado.txt";
 
         public const string ArquivoMarcadorNosso = ".modpack_grupo";
         public const string ArquivoMarcadorBeta = ".modpack_beta";
@@ -101,6 +108,11 @@ namespace RepoModManager
         public static readonly string CaminhoConfigRepoEstavelLocal = Path.Combine(
             PastaDadosAppLocal,
             "caminho_repo_estavel.txt"
+        );
+
+        public static readonly string CaminhoModoGraficoGlobal = Path.Combine(
+            PastaDadosAppLocal,
+            "modo_grafico.txt"
         );
 
         public const string PastaRepoEstavelPadrao = @"D:\Drive\Backup_PC\Games\REPO\repo_mods_git";

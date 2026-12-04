@@ -293,10 +293,11 @@ namespace RepoModManager
                 }
             }
 
-            EscreverTextoSeguro(
-                Path.Combine(bepDestino, AppConfig.ArquivoMarcadorBase),
-                "BepInEx ativo em modo limpo (apenas menu de mods, sem mods do NoobSupremo)."
-            );
+            EstadoLocalService.Atualizar(destinoRaiz, e =>
+            {
+                e.ModpackAtivo = false;
+                e.BaseVazia = true;
+            });
 
             return pluginsCopiados;
         }
@@ -314,7 +315,7 @@ namespace RepoModManager
         public static bool RaizTemMarcadorNosso(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return false;
-            return File.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorNosso));
+            return EstadoLocalService.Ler(pastaJogo).ModpackAtivo;
         }
 
         public static bool RaizTemNossoModpackIntegro(string pastaJogo)
@@ -325,13 +326,13 @@ namespace RepoModManager
         public static bool RaizEhBeta(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return false;
-            return File.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorBeta));
+            return EstadoLocalService.Ler(pastaJogo).EhBeta;
         }
 
         public static bool GavetaTemMarcadorBeta(string pastaGaveta)
         {
-            if (string.IsNullOrEmpty(pastaGaveta)) return false;
-            return File.Exists(Path.Combine(pastaGaveta, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorBeta));
+            if (string.IsNullOrEmpty(pastaGaveta) || !Directory.Exists(pastaGaveta)) return false;
+            return EstadoLocalService.Ler(pastaGaveta).EhBeta;
         }
 
         public static bool CanalAtualEhBeta(string pastaJogo)
@@ -363,27 +364,17 @@ namespace RepoModManager
         public static void MarcarOuLimparBetaNaRaiz(string pastaJogo, bool ehBeta)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return;
-            string pastaBep = Path.Combine(pastaJogo, AppConfig.PastaBepInEx);
-            string marcadorBeta = Path.Combine(pastaBep, AppConfig.ArquivoMarcadorBeta);
-
-            if (ehBeta)
-            {
-                Directory.CreateDirectory(pastaBep);
-                EscreverTextoSeguro(
-                    marcadorBeta,
-                    "Canal BETA ativo (" + AppConfig.GitHubRepoBeta + ")"
-                );
-            }
-            else if (File.Exists(marcadorBeta))
-            {
-                ExcluirArquivoSeguro(marcadorBeta);
-            }
+            EstadoLocalService.Atualizar(pastaJogo, e => e.Canal = ehBeta ? "Beta" : "Estavel");
+            EstadoLocalService.LimparMarcadoresOcultosAntigos(pastaJogo);
         }
 
         // Guarda o ambiente completo do canal atual (mods + _Modpack_Dados + _Modpack_Log.txt) numa gaveta dedicada
         public static bool GuardarCanalCompletoNaGaveta(string pastaJogo, string pastaDestinoGaveta, bool ehAdmin)
         {
             EncerrarProcessosAuxiliaresDoJogo(pastaJogo);
+
+            if (ehAdmin)
+                SyncConfigService.RestaurarModsPrivadosAdmin(pastaJogo, null);
 
             string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
             bool raizTemNosso = RaizTemMarcadorNosso(pastaJogo) ||
@@ -484,35 +475,37 @@ namespace RepoModManager
             MarcarOuLimparBetaNaRaiz(pastaJogo, true);
         }
 
-        // Garante que as listas do ADM (ModsPermitidos.cfg e Publico.txt) sejam aproveitadas caso estejam ausentes no canal ativo
-        public static void CopiarListasAdminSeAusentes(string pastaOrigemCanal, string pastaJogo)
+        public static void SincronizarListasAdminEntreCanais(string pastaOrigemCanal, string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaOrigemCanal) || !Directory.Exists(pastaOrigemCanal))
                 return;
 
-            string whitelistOrigem = Path.Combine(pastaOrigemCanal, AppConfig.PastaBepInEx, AppConfig.PastaAdmin, AppConfig.ArquivoWhitelistHost);
-            string whitelistDestino = SyncConfigService.CaminhoWhitelistHost(pastaJogo);
-            if (File.Exists(whitelistOrigem) && !File.Exists(whitelistDestino))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(whitelistDestino));
-                CopiarArquivoSeguro(whitelistOrigem, whitelistDestino);
-            }
+            SincronizarArquivoMaisRecente(
+                Path.Combine(pastaOrigemCanal, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo, AppConfig.PastaAdmin, AppConfig.ArquivoWhitelistHost),
+                SyncConfigService.CaminhoWhitelistHost(pastaJogo));
 
-            string publicoOrigem = Path.Combine(pastaOrigemCanal, AppConfig.PastaBepInEx, AppConfig.PastaAdmin, AppConfig.PastaCheckPublic, AppConfig.ArquivoListaPublico);
-            string publicoDestino = SyncConfigService.CaminhoArquivoListaPublico(pastaJogo);
-            if (File.Exists(publicoOrigem) && !File.Exists(publicoDestino))
+            SincronizarArquivoMaisRecente(
+                Path.Combine(pastaOrigemCanal, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo, AppConfig.PastaAdmin, AppConfig.ArquivoListaPublico),
+                SyncConfigService.CaminhoArquivoListaPublico(pastaJogo));
+
+            // Espelho temporário em BepInEx\Admin até atualizarmos o CheckLib
+            SyncConfigService.EspelharArquivosParaCheckLibLegado(pastaJogo);
+        }
+
+        private static void SincronizarArquivoMaisRecente(string origem, string destino)
+        {
+            if (!File.Exists(origem)) return;
+            if (!File.Exists(destino) || File.GetLastWriteTimeUtc(origem) > File.GetLastWriteTimeUtc(destino))
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(publicoDestino));
-                CopiarArquivoSeguro(publicoOrigem, publicoDestino);
+                Directory.CreateDirectory(Path.GetDirectoryName(destino));
+                CopiarArquivoSeguro(origem, destino);
             }
         }
 
         public static bool RaizEhApenasBaseVazia(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return false;
-
-            string marcadorBase = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorBase);
-            if (!File.Exists(marcadorBase)) return false;
+            if (!EstadoLocalService.Ler(pastaJogo).BaseVazia) return false;
 
             string pastaPlugins = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "plugins");
             if (!Directory.Exists(pastaPlugins)) return true;
@@ -529,7 +522,8 @@ namespace RepoModManager
 
         public static bool GavetaTemNossoModpack(string pastaGaveta)
         {
-            return File.Exists(Path.Combine(pastaGaveta, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorNosso));
+            if (string.IsNullOrEmpty(pastaGaveta) || !Directory.Exists(pastaGaveta)) return false;
+            return EstadoLocalService.Ler(pastaGaveta).ModpackAtivo;
         }
 
         public static bool PastaTemAlgumItemDeMod(string pastaBase)
@@ -563,7 +557,9 @@ namespace RepoModManager
 
             foreach (string sub in subPastas)
             {
-                if (!string.Equals(Path.GetFileName(sub), AppConfig.PastaAdmin, StringComparison.OrdinalIgnoreCase))
+                string nome = Path.GetFileName(sub);
+                if (!string.Equals(nome, AppConfig.PastaAdmin, StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(nome, AppConfig.PastaNoobSupremo, StringComparison.OrdinalIgnoreCase))
                     return false;
             }
 
@@ -584,9 +580,7 @@ namespace RepoModManager
             if (RaizEhApenasBaseVazia(pastaJogo)) return;
             if (RaizTemApenasPastaAdmin(pastaJogo)) return;
 
-            string marcadorBase = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorBase);
-            if (File.Exists(marcadorBase))
-                ExcluirArquivoSeguro(marcadorBase);
+            EstadoLocalService.LimparMarcadoresOcultosAntigos(pastaJogo);
 
             string pastaBackup = Path.Combine(pastaJogo, AppConfig.PastaBackupAmigo);
             if (Directory.Exists(pastaBackup))
