@@ -53,17 +53,77 @@ namespace RepoModManager
             public bool TeveTimestamp;
         }
 
+        public static string ResolverCaminhoNoobLog(string pastaJogo)
+        {
+            if (string.IsNullOrEmpty(pastaJogo))
+                return null;
+
+            string pastaNoobSupremo = SyncConfigService.CaminhoPastaNoobSupremo(pastaJogo);
+            string alvoNoobLog = Path.Combine(pastaNoobSupremo, AppConfig.PastaNoobLog);
+
+            if (Directory.Exists(alvoNoobLog))
+            {
+                string direto = Path.Combine(alvoNoobLog, AppConfig.ArquivoNoobLog);
+                if (File.Exists(direto))
+                    return direto;
+
+                string maisRecente = ObterArquivoMaisRecente(alvoNoobLog, "*.log")
+                                     ?? ObterArquivoMaisRecente(alvoNoobLog, "*.txt");
+                if (!string.IsNullOrEmpty(maisRecente))
+                    return maisRecente;
+            }
+
+            string arquivoDiretoLog = Path.Combine(pastaNoobSupremo, AppConfig.ArquivoNoobLog);
+            if (File.Exists(arquivoDiretoLog))
+                return arquivoDiretoLog;
+
+            if (File.Exists(alvoNoobLog))
+                return alvoNoobLog;
+
+            return null;
+        }
+
+        private static string ResolverCaminhoLogDoJogo(string pastaJogo)
+        {
+            string noobLog = ResolverCaminhoNoobLog(pastaJogo);
+            if (!string.IsNullOrEmpty(noobLog))
+                return noobLog;
+
+            string caminhoOriginal = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "LogOutput.log");
+            return File.Exists(caminhoOriginal) ? caminhoOriginal : null;
+        }
+
+        private static string ObterArquivoMaisRecente(string pasta, string padrao)
+        {
+            try
+            {
+                string melhor = null;
+                DateTime melhorData = DateTime.MinValue;
+                foreach (string arq in Directory.GetFiles(pasta, padrao, SearchOption.AllDirectories))
+                {
+                    DateTime dt = File.GetLastWriteTimeUtc(arq);
+                    if (melhor == null || dt > melhorData)
+                    {
+                        melhor = arq;
+                        melhorData = dt;
+                    }
+                }
+                return melhor;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public static async Task<ResultadoUploadLog> EnviarLogDoJogoAsync(string pastaJogo, Action<string> aoStatus)
         {
             if (string.IsNullOrEmpty(pastaJogo))
                 return new ResultadoUploadLog { Sucesso = false, Erro = "Pasta do R.E.P.O. não selecionada." };
 
-            string caminhoSmart = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "LogSmart.log");
-            string caminhoOriginal = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "LogOutput.log");
-
-            string caminhoLog = File.Exists(caminhoSmart) ? caminhoSmart : caminhoOriginal;
-            if (!File.Exists(caminhoLog))
-                return new ResultadoUploadLog { Sucesso = false, Erro = "Nenhum arquivo de log (LogSmart.log ou LogOutput.log) encontrado." };
+            string caminhoLog = ResolverCaminhoLogDoJogo(pastaJogo);
+            if (string.IsNullOrEmpty(caminhoLog) || !File.Exists(caminhoLog))
+                return new ResultadoUploadLog { Sucesso = false, Erro = "Nenhum arquivo de log encontrado em BepInEx\\NoobSupremo\\NoobLog nem BepInEx\\LogOutput.log." };
 
             string nomeArquivo = Path.GetFileName(caminhoLog);
             aoStatus?.Invoke($"Lendo {nomeArquivo} (seguro com o jogo aberto)...");
@@ -86,10 +146,18 @@ namespace RepoModManager
                 sb.AppendLine("=== DIAGNOSTICO REPO MOD MANAGER ===");
                 sb.AppendLine("DataLocal=" + DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss"));
                 sb.AppendLine("VersaoInstalador=v" + AppConfig.VersaoApp);
+#if STORE_BUILD
+                sb.AppendLine("OrigemBuild=MicrosoftStore");
+#else
+                sb.AppendLine("OrigemBuild=StandaloneExe");
+#endif
                 sb.AppendLine("PastaJogo=" + pastaJogo);
                 sb.AppendLine("WinhttpExiste=" + File.Exists(Path.Combine(pastaJogo, "winhttp.dll")));
                 sb.AppendLine("PluginsGraficoExiste=" + Directory.Exists(GraficoService.CaminhoPastaGraficoAtivo(pastaJogo)));
-                sb.AppendLine("SmartLogExiste=" + File.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "LogSmart.log")));
+                string caminhoNoobLog = ResolverCaminhoNoobLog(pastaJogo);
+                sb.AppendLine("NoobLogExiste=" + !string.IsNullOrEmpty(caminhoNoobLog));
+                if (!string.IsNullOrEmpty(caminhoNoobLog))
+                    sb.AppendLine("NoobLogArquivo=" + GameStorageService.ObterCaminhoRelativo(pastaJogo, caminhoNoobLog));
                 sb.AppendLine("NetSyncExiste=" + File.Exists(SyncConfigService.CaminhoSyncAssinado(pastaJogo)));
 
                 var logLocal = SyncConfigService.LerLogLocal(pastaJogo);
@@ -110,11 +178,10 @@ namespace RepoModManager
                 {
                     EstadoLocal inferido = EstadoLocalService.Ler(pastaJogo);
                     sb.AppendLine("(arquivo estado.txt ainda nao existe — valores detectados:)");
-                    sb.AppendLine("Canal=" + inferido.Canal);
-                    sb.AppendLine("Grafico=" + inferido.Grafico);
-                    sb.AppendLine("ModoServidor=" + inferido.ModoServidor);
-                    sb.AppendLine("ModpackAtivo=" + inferido.ModpackAtivo);
-                    sb.AppendLine("BaseVazia=" + inferido.BaseVazia);
+                    sb.AppendLine("VersaoModpack=" + inferido.VersaoModpack);
+                    sb.AppendLine("PerfilGrafico=" + inferido.PerfilGrafico);
+                    sb.AppendLine("EstadoInstalacao=" + inferido.EstadoInstalacao);
+                    sb.AppendLine("LogsDiagnostico=" + inferido.LogsDiagnostico);
                 }
 
                 return sb.ToString();
@@ -238,12 +305,9 @@ namespace RepoModManager
             if (string.IsNullOrEmpty(pastaJogo))
                 return new ResultadoDownloadLog { Sucesso = false, Erro = "Pasta do R.E.P.O. não selecionada." };
 
-            string smart = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "LogSmart.log");
-            string orig = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "LogOutput.log");
-            string alvo = File.Exists(smart) ? smart : orig;
-
-            if (!File.Exists(alvo))
-                return new ResultadoDownloadLog { Sucesso = false, Erro = "Nenhum LogSmart.log ou LogOutput.log encontrado na pasta do jogo." };
+            string alvo = ResolverCaminhoLogDoJogo(pastaJogo);
+            if (string.IsNullOrEmpty(alvo) || !File.Exists(alvo))
+                return new ResultadoDownloadLog { Sucesso = false, Erro = "Nenhum arquivo de log encontrado em BepInEx\\NoobSupremo\\NoobLog nem BepInEx\\LogOutput.log." };
 
             return await Task.Run(() =>
             {

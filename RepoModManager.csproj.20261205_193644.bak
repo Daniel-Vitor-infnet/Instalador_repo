@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>7.0.0</Version>
+    <AssemblyVersion>7.0.0</AssemblyVersion>
+    <FileVersion>7.0.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>

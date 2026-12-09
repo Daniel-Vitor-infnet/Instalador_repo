@@ -6,20 +6,61 @@ namespace RepoModManager
 {
     internal sealed class EstadoLocal
     {
-        public string Canal { get; set; } = "Estavel";       // Estavel | Beta
-        public string Grafico { get; set; } = "Original";    // Original | Desempenho | Qualidade
-        public string ModoServidor { get; set; } = "Privado"; // Privado | Publico
-        public bool ModpackAtivo { get; set; }
-        public bool BaseVazia { get; set; }
+        public string VersaoModpack { get; set; } = "Estavel";       // Estavel | Beta
+        public string PackVersao { get; set; } = "";                 // YYYY.MM.DD-HHmm (commit7)
+        public string PackHash { get; set; } = "";                   // PackHash do net_sync.dat
+        public string PerfilGrafico { get; set; } = "Original";      // Original | Batata | Desempenho | Qualidade
+        public string EstadoInstalacao { get; set; } = "Vanilla";    // Modpack | SomenteMenu | Pessoais | Vanilla
+        public string ModoLobbyAdm { get; set; } = "Completo";       // Completo | Publico (somente ADM)
+        public bool GravarModoLobbyAdm { get; set; }
+        public bool LogsDiagnostico { get; set; }
+        public bool TemChaveLogsDiagnostico { get; set; }
+        public bool Reset1 { get; set; }
+        public bool TemChaveReset1 { get; set; }
 
-        public bool EhBeta => string.Equals(Canal, "Beta", StringComparison.OrdinalIgnoreCase);
-        public bool EhPublico => string.Equals(ModoServidor, "Publico", StringComparison.OrdinalIgnoreCase);
+        public bool EhBeta => string.Equals(VersaoModpack, "Beta", StringComparison.OrdinalIgnoreCase);
+        public bool EhPublico => string.Equals(ModoLobbyAdm, "Publico", StringComparison.OrdinalIgnoreCase);
+
+        // Propriedades de compatibilidade com chamadas existentes
+        public string Canal { get => VersaoModpack; set => VersaoModpack = value; }
+        public string Grafico { get => PerfilGrafico; set => PerfilGrafico = value; }
+        public string ModoServidor
+        {
+            get => EhPublico ? "Publico" : "Privado";
+            set
+            {
+                ModoLobbyAdm = string.Equals(value, "Publico", StringComparison.OrdinalIgnoreCase) ? "Publico" : "Completo";
+                GravarModoLobbyAdm = true;
+            }
+        }
+        public bool ModpackAtivo
+        {
+            get => string.Equals(EstadoInstalacao, "Modpack", StringComparison.OrdinalIgnoreCase);
+            set
+            {
+                if (value) EstadoInstalacao = "Modpack";
+                else if (string.Equals(EstadoInstalacao, "Modpack", StringComparison.OrdinalIgnoreCase)) EstadoInstalacao = "Vanilla";
+            }
+        }
+        public bool BaseVazia
+        {
+            get => string.Equals(EstadoInstalacao, "SomenteMenu", StringComparison.OrdinalIgnoreCase);
+            set
+            {
+                if (value) EstadoInstalacao = "SomenteMenu";
+                else if (string.Equals(EstadoInstalacao, "SomenteMenu", StringComparison.OrdinalIgnoreCase)) EstadoInstalacao = "Vanilla";
+            }
+        }
+        public bool LogsCompletos { get => LogsDiagnostico; set => LogsDiagnostico = value; }
+        public bool TemChaveLogsCompletos { get => TemChaveLogsDiagnostico; set => TemChaveLogsDiagnostico = value; }
 
         public ModoGrafico ObterModoGraficoEnum()
         {
-            if (string.Equals(Grafico, GraficoService.PerfilDesempenho, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(PerfilGrafico, GraficoService.PerfilBatata, StringComparison.OrdinalIgnoreCase))
+                return ModoGrafico.Batata;
+            if (string.Equals(PerfilGrafico, GraficoService.PerfilDesempenho, StringComparison.OrdinalIgnoreCase))
                 return ModoGrafico.Desempenho;
-            if (string.Equals(Grafico, GraficoService.PerfilQualidade, StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(PerfilGrafico, GraficoService.PerfilQualidade, StringComparison.OrdinalIgnoreCase))
                 return ModoGrafico.Qualidade;
             return ModoGrafico.Original;
         }
@@ -29,7 +70,7 @@ namespace RepoModManager
     {
         public static string CaminhoEstado(string pastaBase)
         {
-            return Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo, AppConfig.ArquivoEstado);
+            return RepoPaths.De(pastaBase).EstadoTxt;
         }
 
         public static bool ExisteEstado(string pastaBase)
@@ -37,8 +78,34 @@ namespace RepoModManager
             return !string.IsNullOrEmpty(pastaBase) && File.Exists(CaminhoEstado(pastaBase));
         }
 
-        // Lê o estado.txt da raiz ou de qualquer gaveta de backup.
-        // Se ainda não existir, infere dos marcadores antigos sem precisar varrer tudo toda hora.
+        public static bool ObterReset1Global()
+        {
+            try { return File.Exists(AppConfig.CaminhoReset1Global) && File.ReadAllText(AppConfig.CaminhoReset1Global, Encoding.UTF8).Trim().Equals("True", StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
+        }
+
+        public static void SalvarReset1Global(bool valor)
+        {
+            try { Directory.CreateDirectory(AppConfig.PastaDadosAppLocal); File.WriteAllText(AppConfig.CaminhoReset1Global, valor ? "True" : "False", AppConfig.Utf8SemBom); }
+            catch { }
+        }
+
+        public static bool? ObterLogsGlobal()
+        {
+            try
+            {
+                if (!File.Exists(AppConfig.CaminhoLogsGlobal)) return null;
+                return File.ReadAllText(AppConfig.CaminhoLogsGlobal, Encoding.UTF8).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return null; }
+        }
+
+        public static void SalvarLogsGlobal(bool valor)
+        {
+            try { Directory.CreateDirectory(AppConfig.PastaDadosAppLocal); File.WriteAllText(AppConfig.CaminhoLogsGlobal, valor ? "True" : "False", AppConfig.Utf8SemBom); }
+            catch { }
+        }
+
         public static EstadoLocal Ler(string pastaBase)
         {
             var estado = new EstadoLocal();
@@ -48,6 +115,10 @@ namespace RepoModManager
             string caminho = CaminhoEstado(pastaBase);
             if (!File.Exists(caminho))
                 return InferirDoLegado(pastaBase);
+
+            bool leuEstadoInstalacaoNovo = false;
+            bool legadoModpackAtivo = false;
+            bool legadoBaseVazia = false;
 
             try
             {
@@ -63,16 +134,65 @@ namespace RepoModManager
                     string chave = linha.Substring(0, eq).Trim();
                     string valor = linha.Substring(eq + 1).Trim();
 
-                    if (chave.Equals("Canal", StringComparison.OrdinalIgnoreCase))
-                        estado.Canal = valor.Equals("Beta", StringComparison.OrdinalIgnoreCase) ? "Beta" : "Estavel";
-                    else if (chave.Equals("Grafico", StringComparison.OrdinalIgnoreCase))
-                        estado.Grafico = NormalizarGrafico(valor);
-                    else if (chave.Equals("ModoServidor", StringComparison.OrdinalIgnoreCase))
-                        estado.ModoServidor = valor.Equals("Publico", StringComparison.OrdinalIgnoreCase) ? "Publico" : "Privado";
+                    if (chave.Equals("VersaoModpack", StringComparison.OrdinalIgnoreCase) ||
+                        chave.Equals("Canal", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.VersaoModpack = valor.Equals("Beta", StringComparison.OrdinalIgnoreCase) ? "Beta" : "Estavel";
+                    }
+                    else if (chave.Equals("PerfilGrafico", StringComparison.OrdinalIgnoreCase) ||
+                             chave.Equals("Grafico", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.PerfilGrafico = NormalizarGrafico(valor);
+                    }
+                    else if (chave.Equals("EstadoInstalacao", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.EstadoInstalacao = NormalizarEstadoInstalacao(valor);
+                        leuEstadoInstalacaoNovo = true;
+                    }
+                    else if (chave.Equals("ModoLobbyAdm", StringComparison.OrdinalIgnoreCase) ||
+                             chave.Equals("ModoServidor", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.ModoLobbyAdm = valor.Equals("Publico", StringComparison.OrdinalIgnoreCase) ? "Publico" : "Completo";
+                        if (chave.Equals("ModoLobbyAdm", StringComparison.OrdinalIgnoreCase))
+                            estado.GravarModoLobbyAdm = true;
+                    }
                     else if (chave.Equals("ModpackAtivo", StringComparison.OrdinalIgnoreCase))
-                        estado.ModpackAtivo = valor.Equals("True", StringComparison.OrdinalIgnoreCase);
+                    {
+                        legadoModpackAtivo = valor.Equals("True", StringComparison.OrdinalIgnoreCase);
+                    }
                     else if (chave.Equals("BaseVazia", StringComparison.OrdinalIgnoreCase))
-                        estado.BaseVazia = valor.Equals("True", StringComparison.OrdinalIgnoreCase);
+                    {
+                        legadoBaseVazia = valor.Equals("True", StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (chave.Equals("LogsDiagnostico", StringComparison.OrdinalIgnoreCase) ||
+                             chave.Equals("LogsCompletos", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.LogsDiagnostico = valor.Equals("True", StringComparison.OrdinalIgnoreCase);
+                        estado.TemChaveLogsDiagnostico = true;
+                    }
+                    else if (chave.Equals("PackVersao", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.PackVersao = valor;
+                    }
+                    else if (chave.Equals("PackHash", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.PackHash = valor;
+                    }
+                    else if (chave.Equals("reset_1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        estado.Reset1 = valor.Equals("True", StringComparison.OrdinalIgnoreCase);
+                        estado.TemChaveReset1 = true;
+                    }
+                }
+
+                if (!estado.Reset1 && ObterReset1Global())
+                    estado.Reset1 = true;
+
+                if (!leuEstadoInstalacaoNovo)
+                {
+                    if (legadoModpackAtivo) estado.EstadoInstalacao = "Modpack";
+                    else if (legadoBaseVazia) estado.EstadoInstalacao = "SomenteMenu";
+                    else estado.EstadoInstalacao = "Vanilla";
                 }
             }
             catch { }
@@ -80,7 +200,7 @@ namespace RepoModManager
             return estado;
         }
 
-        public static void Salvar(string pastaBase, EstadoLocal estado)
+        public static void Salvar(string pastaBase, EstadoLocal estado, bool incluirCamposAdmin = false)
         {
             if (string.IsNullOrEmpty(pastaBase) || estado == null)
                 return;
@@ -90,33 +210,47 @@ namespace RepoModManager
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
+            bool ehPcAdmin = incluirCamposAdmin ||
+                             estado.GravarModoLobbyAdm ||
+                             File.Exists(RepoPaths.De(pastaBase).WhitelistHostCfg) ||
+                             File.Exists(RepoPaths.De(pastaBase).ListaPublicoTxt);
+
+            bool reset1Final = estado.Reset1 || ehPcAdmin || ObterReset1Global();
+            if (reset1Final) SalvarReset1Global(true);
+
             var sb = new StringBuilder();
-            sb.AppendLine("# Estado atual do ModPack (gerenciado pelo RepoModManager)");
-            sb.AppendLine("Canal=" + (estado.EhBeta ? "Beta" : "Estavel"));
-            sb.AppendLine("Grafico=" + NormalizarGrafico(estado.Grafico));
-            sb.AppendLine("ModoServidor=" + (estado.EhPublico ? "Publico" : "Privado"));
-            sb.AppendLine("ModpackAtivo=" + (estado.ModpackAtivo ? "True" : "False"));
-            sb.AppendLine("BaseVazia=" + (estado.BaseVazia ? "True" : "False"));
+            sb.AppendLine("# Estado do ModPack (gerenciado pelo RepoModManager v" + AppConfig.VersaoApp + ")");
+            sb.AppendLine("VersaoModpack=" + (estado.EhBeta ? "Beta" : "Estavel"));
+            if (!string.IsNullOrWhiteSpace(estado.PackVersao))
+                sb.AppendLine("PackVersao=" + estado.PackVersao);
+            if (!string.IsNullOrWhiteSpace(estado.PackHash))
+                sb.AppendLine("PackHash=" + estado.PackHash);
+            sb.AppendLine("PerfilGrafico=" + NormalizarGrafico(estado.PerfilGrafico));
+            sb.AppendLine("EstadoInstalacao=" + NormalizarEstadoInstalacao(estado.EstadoInstalacao));
+            if (estado.TemChaveLogsDiagnostico)
+                sb.AppendLine("LogsDiagnostico=" + (estado.LogsDiagnostico ? "True" : "False"));
+            sb.AppendLine("reset_1=" + (reset1Final ? "True" : "False"));
+
+            if (ehPcAdmin)
+                sb.AppendLine("ModoLobbyAdm=" + (estado.EhPublico ? "Publico" : "Completo"));
 
             GameStorageService.EscreverTextoSeguro(caminho, sb.ToString());
         }
 
-        public static EstadoLocal Atualizar(string pastaBase, Action<EstadoLocal> alterar)
+        public static EstadoLocal Atualizar(string pastaBase, Action<EstadoLocal> alterar, bool incluirCamposAdmin = false)
         {
             EstadoLocal estado = Ler(pastaBase);
             alterar?.Invoke(estado);
-            Salvar(pastaBase, estado);
+            Salvar(pastaBase, estado, incluirCamposAdmin);
             return estado;
         }
 
-        // Migra marcadores ocultos antigos (.modpack_beta, .modpack_grupo, .modpack_base_vazia, .modo_grafico)
-        // para dentro de estado.txt e apaga os arquivos antigos para nunca mais gerar estado fantasma.
         public static void MigrarSeNecessario(string pastaJogo, Action<string, string> aoLog = null)
         {
             if (string.IsNullOrEmpty(pastaJogo))
                 return;
 
-            string pastaBep = Path.Combine(pastaJogo, AppConfig.PastaBepInEx);
+            string pastaBep = RepoPaths.De(pastaJogo).BepInEx;
             if (!Directory.Exists(pastaBep))
                 return;
 
@@ -124,7 +258,7 @@ namespace RepoModManager
             {
                 EstadoLocal inferido = InferirDoLegado(pastaJogo);
                 Salvar(pastaJogo, inferido);
-                aoLog?.Invoke("INFO", $"Arquivo estado.txt criado (Canal={inferido.Canal}, Grafico={inferido.Grafico}, Servidor={inferido.ModoServidor}).");
+                aoLog?.Invoke("INFO", $"estado.txt criado (Versão={inferido.VersaoModpack}, Gráfico={inferido.PerfilGrafico}, Estado={inferido.EstadoInstalacao}).");
             }
 
             LimparMarcadoresOcultosAntigos(pastaJogo);
@@ -165,29 +299,31 @@ namespace RepoModManager
             bool temBase = File.Exists(Path.Combine(ns, AppConfig.ArquivoMarcadorBase)) ||
                            File.Exists(Path.Combine(bep, AppConfig.ArquivoMarcadorBase));
 
-            e.Canal = temBeta ? "Beta" : "Estavel";
-            e.ModpackAtivo = temNosso;
-            e.BaseVazia = temBase;
+            e.VersaoModpack = temBeta ? "Beta" : "Estavel";
+            e.EstadoInstalacao = temNosso ? "Modpack" : (temBase ? "SomenteMenu" : "Vanilla");
 
-            // Infere gráfico antigo
             string marcadorGraf = Path.Combine(bep, "plugins", GraficoService.PastaGrafico, ".modo_grafico");
             if (File.Exists(marcadorGraf))
             {
-                try { e.Grafico = NormalizarGrafico(File.ReadAllText(marcadorGraf).Trim()); } catch { }
+                try { e.PerfilGrafico = NormalizarGrafico(File.ReadAllText(marcadorGraf).Trim()); } catch { }
             }
+            else if (Directory.Exists(Path.Combine(bep, "plugins", GraficoService.PerfilBatata)))
+                e.PerfilGrafico = GraficoService.PerfilBatata;
             else if (Directory.Exists(Path.Combine(bep, "plugins", GraficoService.PerfilDesempenho)))
-                e.Grafico = GraficoService.PerfilDesempenho;
+                e.PerfilGrafico = GraficoService.PerfilDesempenho;
             else if (Directory.Exists(Path.Combine(bep, "plugins", GraficoService.PerfilQualidade)))
-                e.Grafico = GraficoService.PerfilQualidade;
+                e.PerfilGrafico = GraficoService.PerfilQualidade;
 
-            // Infere Modo Público
             string priv = Path.Combine(pastaBase, AppConfig.PastaModsPrivados);
             if (Directory.Exists(priv))
             {
                 try
                 {
                     if (Directory.GetFiles(priv, "*.*", SearchOption.AllDirectories).Length > 0)
-                        e.ModoServidor = "Publico";
+                    {
+                        e.ModoLobbyAdm = "Publico";
+                        e.GravarModoLobbyAdm = true;
+                    }
                 }
                 catch { }
             }
@@ -195,8 +331,18 @@ namespace RepoModManager
             return e;
         }
 
+        public static string NormalizarEstadoInstalacao(string valor)
+        {
+            if (string.Equals(valor, "Modpack", StringComparison.OrdinalIgnoreCase)) return "Modpack";
+            if (string.Equals(valor, "SomenteMenu", StringComparison.OrdinalIgnoreCase)) return "SomenteMenu";
+            if (string.Equals(valor, "Pessoais", StringComparison.OrdinalIgnoreCase)) return "Pessoais";
+            return "Vanilla";
+        }
+
         private static string NormalizarGrafico(string valor)
         {
+            if (string.Equals(valor, GraficoService.PerfilBatata, StringComparison.OrdinalIgnoreCase))
+                return GraficoService.PerfilBatata;
             if (string.Equals(valor, GraficoService.PerfilDesempenho, StringComparison.OrdinalIgnoreCase))
                 return GraficoService.PerfilDesempenho;
             if (string.Equals(valor, GraficoService.PerfilQualidade, StringComparison.OrdinalIgnoreCase))

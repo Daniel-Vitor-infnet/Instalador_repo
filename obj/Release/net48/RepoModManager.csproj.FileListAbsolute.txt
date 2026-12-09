@@ -20,3 +20,6 @@ D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Release\net48\RepoModManager.csproj
 D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Release\net48\RepoModManager.sourcelink.json
 D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Release\net48\RepoModManager.exe
 D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Release\net48\RepoModManager.pdb
+D:\Drive\Backup_PC\Games\REPO\RepoModManager.Package\obj_store\bin\RepoModManager.exe.config
+D:\Drive\Backup_PC\Games\REPO\RepoModManager.Package\obj_store\bin\RepoModManager.exe
+D:\Drive\Backup_PC\Games\REPO\RepoModManager.Package\obj_store\bin\RepoModManager.pdb

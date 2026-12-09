@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace RepoModManager
@@ -8,6 +9,7 @@ namespace RepoModManager
     public enum ModoGrafico
     {
         Original,
+        Batata,
         Desempenho,
         Qualidade,
         Misto
@@ -23,10 +25,11 @@ namespace RepoModManager
     public static class GraficoService
     {
         public const string PastaGrafico = "grafico";
+        public const string PerfilBatata = "Batata";
         public const string PerfilDesempenho = "Desempenho";
         public const string PerfilQualidade = "Qualidade";
 
-        public static readonly string[] Perfis = { PerfilDesempenho, PerfilQualidade };
+        public static readonly string[] Perfis = { PerfilBatata, PerfilDesempenho, PerfilQualidade };
 
         public static string CaminhoPastaGraficoOrigem(string pastaJogo)
             => Path.Combine(pastaJogo, AppConfig.PastaBepInEx, PastaGrafico);
@@ -41,12 +44,21 @@ namespace RepoModManager
             => Path.Combine(CaminhoPastaGraficoOrigem(pastaJogo), perfil);
 
         public static string NomePerfil(ModoGrafico modo)
-            => modo == ModoGrafico.Desempenho ? PerfilDesempenho : (modo == ModoGrafico.Qualidade ? PerfilQualidade : null);
+        {
+            switch (modo)
+            {
+                case ModoGrafico.Batata: return PerfilBatata;
+                case ModoGrafico.Desempenho: return PerfilDesempenho;
+                case ModoGrafico.Qualidade: return PerfilQualidade;
+                default: return null;
+            }
+        }
 
         public static string RotuloModo(ModoGrafico modo)
         {
             switch (modo)
             {
+                case ModoGrafico.Batata: return "BATATA";
                 case ModoGrafico.Desempenho: return "DESEMPENHO";
                 case ModoGrafico.Qualidade: return "QUALIDADE";
                 case ModoGrafico.Misto: return "MISTO";
@@ -62,8 +74,16 @@ namespace RepoModManager
             if (string.IsNullOrEmpty(pastaJogo) || string.IsNullOrEmpty(perfil)) return false;
             string origem = CaminhoPerfilOrigem(pastaJogo, perfil);
             string legado = Path.Combine(CaminhoPastaPlugins(pastaJogo), perfil);
-            return (Directory.Exists(origem) && Directory.GetFiles(origem, "*.*", SearchOption.AllDirectories).Length > 0) ||
-                   Directory.Exists(legado);
+            bool proprio = (Directory.Exists(origem) && Directory.GetFiles(origem, "*.*", SearchOption.AllDirectories).Length > 0) ||
+                           Directory.Exists(legado);
+            if (proprio) return true;
+
+            // Batata pode operar usando apenas as DLLs de Desempenho + NoobPerfomeConfig.txt
+            if (string.Equals(perfil, PerfilBatata, StringComparison.OrdinalIgnoreCase))
+                return PerfilDisponivel(pastaJogo, PerfilDesempenho) &&
+                       File.Exists(LogConfigManager.GetPerformanceRulesTxtPath(pastaJogo));
+
+            return false;
         }
 
         // ============================================================
@@ -82,7 +102,10 @@ namespace RepoModManager
             catch { }
 
             if (!string.IsNullOrEmpty(pastaJogoFallback))
-                return ObterModo(pastaJogoFallback);
+            {
+                ModoGrafico atual = ObterModo(pastaJogoFallback);
+                return atual == ModoGrafico.Misto ? ModoGrafico.Original : atual;
+            }
 
             return ModoGrafico.Original;
         }
@@ -91,6 +114,9 @@ namespace RepoModManager
         {
             try
             {
+                if (modo == ModoGrafico.Misto)
+                    modo = ModoGrafico.Original;
+
                 string nome = NomePerfil(modo) ?? "Original";
                 Directory.CreateDirectory(AppConfig.PastaDadosAppLocal);
                 File.WriteAllText(AppConfig.CaminhoModoGraficoGlobal, nome, AppConfig.Utf8SemBom);
@@ -106,11 +132,17 @@ namespace RepoModManager
             if (string.IsNullOrEmpty(pastaJogo) || !PastaPluginsExiste(pastaJogo))
                 return;
 
-            SalvarPreferenciaGlobal(ObterModo(pastaJogo));
+            ModoGrafico detectado = ObterModo(pastaJogo);
+            if (detectado == ModoGrafico.Misto)
+                detectado = ModoGrafico.Original;
+
+            SalvarPreferenciaGlobal(detectado);
         }
 
         private static ModoGrafico ParseModo(string valor)
         {
+            if (string.Equals(valor, PerfilBatata, StringComparison.OrdinalIgnoreCase))
+                return ModoGrafico.Batata;
             if (string.Equals(valor, PerfilDesempenho, StringComparison.OrdinalIgnoreCase))
                 return ModoGrafico.Desempenho;
             if (string.Equals(valor, PerfilQualidade, StringComparison.OrdinalIgnoreCase))
@@ -118,23 +150,169 @@ namespace RepoModManager
             return ModoGrafico.Original;
         }
 
+        public static string[] PerfisCompostos(string pastaJogo, ModoGrafico modo)
+            => PackManifestService.ObterPastasCompostasGrafico(pastaJogo, modo);
+
+        public static string[] PerfisCompostos(ModoGrafico modo)
+        {
+            switch (modo)
+            {
+                case ModoGrafico.Batata: return new[] { PerfilDesempenho, PerfilBatata };
+                case ModoGrafico.Desempenho: return new[] { PerfilDesempenho };
+                case ModoGrafico.Qualidade: return new[] { PerfilQualidade };
+                default: return new string[0];
+            }
+        }
+
+        private static Dictionary<string, string> ConstruirMapaEsperado(string pastaJogo, ModoGrafico modo)
+        {
+            string[] perfis = PerfisCompostos(pastaJogo, modo);
+            if (perfis.Length == 0)
+                return null;
+
+            // Para Batata, exige que a pasta Batata exista com arquivos (evita confundir com Desempenho puro)
+            string perfilPrincipal = NomePerfil(modo);
+            if (string.IsNullOrEmpty(perfilPrincipal) || !PerfilDisponivel(pastaJogo, perfilPrincipal))
+                return null;
+
+            var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string perfil in perfis)
+            {
+                string dirOrigem = CaminhoPerfilOrigem(pastaJogo, perfil);
+                if (!Directory.Exists(dirOrigem))
+                    continue;
+
+                foreach (string arq in Directory.GetFiles(dirOrigem, "*.*", SearchOption.AllDirectories))
+                {
+                    string rel = GameStorageService.ObterCaminhoRelativo(dirOrigem, arq);
+                    mapa[rel] = arq; // Batata vence se houver mesmo caminho relativo que Desempenho
+                }
+            }
+
+            return mapa.Count > 0 ? mapa : null;
+        }
+
+        private static bool PastaAtivaBateComModo(string pastaJogo, ModoGrafico modo, string pastaAtiva)
+        {
+            if (!Directory.Exists(pastaAtiva))
+                return false;
+
+            var esperado = ConstruirMapaEsperado(pastaJogo, modo);
+            if (esperado == null)
+                return false;
+
+            string[] arquivosAtivos = Directory.GetFiles(pastaAtiva, "*.*", SearchOption.AllDirectories);
+            if (arquivosAtivos.Length != esperado.Count)
+                return false;
+
+            var mapaAtivo = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string arq in arquivosAtivos)
+                mapaAtivo[GameStorageService.ObterCaminhoRelativo(pastaAtiva, arq)] = arq;
+
+            foreach (var kv in esperado)
+            {
+                if (!mapaAtivo.TryGetValue(kv.Key, out string arqAtivo))
+                    return false;
+
+                var fiOrig = new FileInfo(kv.Value);
+                var fiAtivo = new FileInfo(arqAtivo);
+                if (fiOrig.Length != fiAtivo.Length)
+                    return false;
+
+                if (!string.Equals(
+                    GameStorageService.CalcularGitBlobSha1(kv.Value),
+                    GameStorageService.CalcularGitBlobSha1(arqAtivo),
+                    StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+
+            return true;
+        }
+
+        // Detecta o modo real no disco (inclusive se mais de um perfil estiver ativo ao mesmo tempo -> Misto)
         public static ModoGrafico ObterModo(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return ModoGrafico.Original;
 
-            EstadoLocal estado = EstadoLocalService.Ler(pastaJogo);
-            ModoGrafico modoTxt = estado.ObterModoGraficoEnum();
+            string pastaPlugins = CaminhoPastaPlugins(pastaJogo);
+            bool legBat = Directory.Exists(Path.Combine(pastaPlugins, PerfilBatata));
+            bool legDes = Directory.Exists(Path.Combine(pastaPlugins, PerfilDesempenho));
+            bool legQua = Directory.Exists(Path.Combine(pastaPlugins, PerfilQualidade));
+            int qtdLeg = (legBat ? 1 : 0) + (legDes ? 1 : 0) + (legQua ? 1 : 0);
+            if (qtdLeg > 1) return ModoGrafico.Misto;
 
-            if (modoTxt == ModoGrafico.Desempenho || modoTxt == ModoGrafico.Qualidade)
+            string pastaAtiva = CaminhoPastaGraficoAtivo(pastaJogo);
+            if (Directory.Exists(pastaAtiva))
             {
-                string pastaAtiva = CaminhoPastaGraficoAtivo(pastaJogo);
-                if (Directory.Exists(pastaAtiva) && Directory.GetFiles(pastaAtiva, "*.*", SearchOption.AllDirectories).Length > 0)
-                    return modoTxt;
+                bool subBat = Directory.Exists(Path.Combine(pastaAtiva, PerfilBatata));
+                bool subDes = Directory.Exists(Path.Combine(pastaAtiva, PerfilDesempenho));
+                bool subQua = Directory.Exists(Path.Combine(pastaAtiva, PerfilQualidade));
+                if ((subBat ? 1 : 0) + (subDes ? 1 : 0) + (subQua ? 1 : 0) > 1)
+                    return ModoGrafico.Misto;
 
-                return ModoGrafico.Original;
+                string[] arquivosAtivos = Directory.GetFiles(pastaAtiva, "*.*", SearchOption.AllDirectories);
+                if (arquivosAtivos.Length > 0)
+                {
+                    bool bateBat = PastaAtivaBateComModo(pastaJogo, ModoGrafico.Batata, pastaAtiva);
+                    bool bateDes = PastaAtivaBateComModo(pastaJogo, ModoGrafico.Desempenho, pastaAtiva);
+                    bool bateQua = PastaAtivaBateComModo(pastaJogo, ModoGrafico.Qualidade, pastaAtiva);
+
+                    int matches = (bateBat ? 1 : 0) + (bateDes ? 1 : 0) + (bateQua ? 1 : 0);
+                    if (matches == 1)
+                    {
+                        if (bateBat) return ModoGrafico.Batata;
+                        if (bateDes) return ModoGrafico.Desempenho;
+                        if (bateQua) return ModoGrafico.Qualidade;
+                    }
+
+                    // Desempate seguro apenas se Batata e Desempenho estiverem momentaneamente com os mesmos arquivos
+                    if (bateBat && bateDes && !bateQua)
+                    {
+                        ModoGrafico salvo = EstadoLocalService.Ler(pastaJogo).ObterModoGraficoEnum();
+                        return salvo == ModoGrafico.Batata ? ModoGrafico.Batata : ModoGrafico.Desempenho;
+                    }
+
+                    return ModoGrafico.Misto;
+                }
             }
 
+            if (legBat) return ModoGrafico.Batata;
+            if (legDes) return ModoGrafico.Desempenho;
+            if (legQua) return ModoGrafico.Qualidade;
+
             return ModoGrafico.Original;
+        }
+
+        // Auto-fix: se detectar ambos os perfis ativos (Misto) ou divergência com o perfil escolhido,
+        // limpa tudo e reaplica somente o perfil único correto.
+        public static void CorrigirSeBugadoOuMisto(string pastaJogo, Action<string> aoLog)
+        {
+            if (string.IsNullOrEmpty(pastaJogo) || !PastaPluginsExiste(pastaJogo))
+                return;
+
+            try
+            {
+                MigrarPastasLegadas(pastaJogo);
+
+                ModoGrafico modoNoDisco = ObterModo(pastaJogo);
+                EstadoLocal estado = EstadoLocalService.Ler(pastaJogo);
+                ModoGrafico modoEstado = estado.ObterModoGraficoEnum();
+
+                // Descobre qual perfil único deve prevalecer
+                ModoGrafico alvo = File.Exists(AppConfig.CaminhoModoGraficoGlobal)
+                    ? ObterPreferenciaGlobal(pastaJogo)
+                    : (modoEstado != ModoGrafico.Misto ? modoEstado : ModoGrafico.Original);
+
+                if (modoNoDisco == ModoGrafico.Misto || modoNoDisco != alvo)
+                {
+                    aoLog?.Invoke($"Corrigindo perfil gráfico ({RotuloModo(modoNoDisco)} -> {RotuloModo(alvo)}) para manter apenas 1 modo ativo...");
+                    Aplicar(pastaJogo, alvo, aoLog, salvarPreferenciaGlobal: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                aoLog?.Invoke("Aviso ao verificar perfil gráfico: " + ex.Message);
+            }
         }
 
         public static ResultadoGrafico Aplicar(string pastaJogo, ModoGrafico alvo, Action<string> aoLog, bool salvarPreferenciaGlobal = true)
@@ -149,6 +327,9 @@ namespace RepoModManager
                     return resultado;
                 }
 
+                if (alvo == ModoGrafico.Misto)
+                    alvo = ModoGrafico.Original;
+
                 MigrarPastasLegadas(pastaJogo);
 
                 string perfilAlvo = NomePerfil(alvo);
@@ -161,14 +342,24 @@ namespace RepoModManager
                     return resultado;
                 }
 
-                if (Directory.Exists(pastaDestino))
-                    GameStorageService.ExcluirDiretorioSeguro(pastaDestino);
+                // 1) Garante remoção completa de qualquer perfil anterior ou duplicado em plugins
+                LimparTodosPerfisAtivosEmPlugins(pastaJogo);
 
+                // 2) Copia os arquivos do perfil escolhido (Batata = Desempenho + Batata)
                 if (perfilAlvo != null)
                 {
-                    string origem = CaminhoPerfilOrigem(pastaJogo, perfilAlvo);
-                    GameStorageService.CopiarDiretorioRecursivo(origem, pastaDestino);
-                    aoLog?.Invoke($"Copiado: BepInEx\\{PastaGrafico}\\{perfilAlvo} -> BepInEx\\plugins\\{PastaGrafico}");
+                    var aplicados = new List<string>();
+                    foreach (string p in PerfisCompostos(pastaJogo, alvo))
+                    {
+                        string origem = CaminhoPerfilOrigem(pastaJogo, p);
+                        if (Directory.Exists(origem) && Directory.GetFiles(origem, "*.*", SearchOption.AllDirectories).Length > 0)
+                        {
+                            GameStorageService.CopiarDiretorioRecursivo(origem, pastaDestino);
+                            aplicados.Add(p);
+                        }
+                    }
+
+                    aoLog?.Invoke($"Ativado {perfilAlvo} ({string.Join(" + ", aplicados)}): BepInEx\\{PastaGrafico} -> BepInEx\\plugins\\{PastaGrafico}");
                 }
                 else
                 {
@@ -181,6 +372,14 @@ namespace RepoModManager
 
                 resultado.ModoFinal = ObterModo(pastaJogo);
                 resultado.Sucesso = resultado.ModoFinal == alvo;
+                if (resultado.Sucesso && PackManifestService.PerfilUsaPresetPerforme(pastaJogo, alvo, out _))
+                {
+                    var perfRes = LogConfigManager.ApplyPerformancePreset(pastaJogo, alvo);
+                    if (!string.IsNullOrWhiteSpace(perfRes.Summary))
+                        aoLog?.Invoke(perfRes.Summary);
+                    foreach (string w in perfRes.Warnings)
+                        aoLog?.Invoke("[NoobPerfomeConfig] " + w);
+                }
                 if (!resultado.Sucesso)
                     resultado.Erro = "Estado final no disco não corresponde ao modo pedido.";
             }
@@ -192,8 +391,22 @@ namespace RepoModManager
             return resultado;
         }
 
+        private static void LimparTodosPerfisAtivosEmPlugins(string pastaJogo)
+        {
+            string pastaAtiva = CaminhoPastaGraficoAtivo(pastaJogo);
+            if (Directory.Exists(pastaAtiva))
+                GameStorageService.ExcluirDiretorioSeguro(pastaAtiva);
+
+            string pastaPlugins = CaminhoPastaPlugins(pastaJogo);
+            foreach (string p in Perfis)
+            {
+                string leg = Path.Combine(pastaPlugins, p);
+                if (Directory.Exists(leg))
+                    GameStorageService.ExcluirDiretorioSeguro(leg);
+            }
+        }
+
         // Sincroniza BepInEx\plugins\grafico com a preferência global usando os arquivos/versões do canal atual.
-        // Detecta qualquer DLL adicionada, removida, renomeada ou atualizada entre Estável e Beta (via SHA-1).
         public static ResultadoGrafico SincronizarComPreferenciaGlobal(string pastaJogo, Action<string> aoLog)
         {
             var resultado = new ResultadoGrafico { Sucesso = true, ModoFinal = ModoGrafico.Original };
@@ -210,13 +423,13 @@ namespace RepoModManager
 
                 if (alvoGlobal == ModoGrafico.Original)
                 {
-                    bool tinhaPasta = Directory.Exists(pastaAtiva);
-                    if (tinhaPasta)
-                        GameStorageService.ExcluirDiretorioSeguro(pastaAtiva);
+                    bool tinhaPasta = Directory.Exists(pastaAtiva) ||
+                                      Perfis.Any(p => Directory.Exists(Path.Combine(CaminhoPastaPlugins(pastaJogo), p)));
+                    LimparTodosPerfisAtivosEmPlugins(pastaJogo);
 
                     EstadoLocalService.Atualizar(pastaJogo, e => e.Grafico = "Original");
                     if (tinhaPasta)
-                        aoLog?.Invoke("Modo gráfico global ORIGINAL aplicado neste canal (arquivos gráficos removidos de plugins).");
+                        aoLog?.Invoke("Modo gráfico global ORIGINAL aplicado (arquivos gráficos removidos de plugins).");
 
                     resultado.ModoFinal = ModoGrafico.Original;
                     return resultado;
@@ -225,10 +438,8 @@ namespace RepoModManager
                 string perfil = NomePerfil(alvoGlobal);
                 if (!PerfilDisponivel(pastaJogo, perfil))
                 {
-                    if (Directory.Exists(pastaAtiva))
-                        GameStorageService.ExcluirDiretorioSeguro(pastaAtiva);
+                    LimparTodosPerfisAtivosEmPlugins(pastaJogo);
 
-                    // Mantém a preferência global intacta, mas registra Original no estado.txt deste canal
                     EstadoLocalService.Atualizar(pastaJogo, e => e.Grafico = "Original");
                     aoLog?.Invoke($"Perfil global {RotuloModo(alvoGlobal)} não existe nesta versão/canal; usando ORIGINAL temporariamente.");
 
@@ -238,16 +449,21 @@ namespace RepoModManager
                     return resultado;
                 }
 
-                string origemPerfil = CaminhoPerfilOrigem(pastaJogo, perfil);
                 bool estadoJaBate = EstadoLocalService.Ler(pastaJogo).ObterModoGraficoEnum() == alvoGlobal;
 
-                if (estadoJaBate && DiretoriosSaoIdenticos(origemPerfil, pastaAtiva))
+                if (estadoJaBate && PastaAtivaBateComModo(pastaJogo, alvoGlobal, pastaAtiva))
                 {
+                    if (PackManifestService.PerfilUsaPresetPerforme(pastaJogo, alvoGlobal, out _))
+                    {
+                        var perfRes = LogConfigManager.ApplyPerformancePreset(pastaJogo, alvoGlobal);
+                        if (perfRes.Success && perfRes.KeysUpdated > 0)
+                            aoLog?.Invoke(perfRes.Summary);
+                    }
                     resultado.ModoFinal = alvoGlobal;
                     return resultado;
                 }
 
-                aoLog?.Invoke($"Sincronizando modo gráfico global {RotuloModo(alvoGlobal)} com os arquivos desta versão...");
+                aoLog?.Invoke($"Sincronizando modo gráfico global {RotuloModo(alvoGlobal)} (apenas 1 perfil ativo)...");
                 return Aplicar(pastaJogo, alvoGlobal, aoLog, salvarPreferenciaGlobal: false);
             }
             catch (Exception ex)

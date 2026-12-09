@@ -46,6 +46,7 @@ namespace RepoModManager
         public bool AtingiuLimiteApi { get; set; }
         public bool VeioDoCacheOuZip { get; set; }
         public InfoInstaladorRemoto Instalador { get; set; }
+        public string LargeFilesJsonSha { get; set; }
         public Dictionary<string, string> ArquivosMod { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -91,20 +92,128 @@ namespace RepoModManager
 
             return await Task.Run(() =>
             {
-                // 1) Feed Atom público (não conta na cota de 60 req/h da API REST!)
-                var viaAtom = TentarConsultarCommitViaAtom(nomeRepo, nomeBranch);
-                if (viaAtom != null && viaAtom.Sucesso)
-                    return viaAtom;
-
-                // 2) Git Smart HTTP info/refs (também não conta na cota da API REST!)
+                // 1) Git Smart HTTP info/refs (sempre em tempo real após git push e 0 cota na API REST)
                 var viaGitRefs = TentarConsultarCommitViaInfoRefs(nomeRepo, nomeBranch);
                 if (viaGitRefs != null && viaGitRefs.Sucesso)
-                    return viaGitRefs;
+                {
+                    // Se o feed Atom já refletir o mesmo SHA, aproveita mensagem e data exata do commit
+                    var viaAtom = TentarConsultarCommitViaAtom(nomeRepo, nomeBranch);
+                    if (viaAtom != null && viaAtom.Sucesso &&
+                        string.Equals(viaAtom.CommitSha, viaGitRefs.CommitSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return viaAtom;
+                    }
 
-                // 3) Fallback final: API REST oficial
+                    // Se o feed Atom ainda não atualizou, consulta a API REST para obter o timestamp UTC real do commit
+                    var viaApi = ConsultarCommitViaApiRest(nomeRepo, nomeBranch);
+                    if (viaApi != null && viaApi.Sucesso &&
+                        string.Equals(viaApi.CommitSha, viaGitRefs.CommitSha, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return viaApi;
+                    }
+
+                    return viaGitRefs;
+                }
+
+                // 2) Fallback: Feed Atom
+                var atomFallback = TentarConsultarCommitViaAtom(nomeRepo, nomeBranch);
+                if (atomFallback != null && atomFallback.Sucesso)
+                    return atomFallback;
+
+                // 3) Fallback final: API REST
                 return ConsultarCommitViaApiRest(nomeRepo, nomeBranch);
             });
         }
+
+#if !STORE_BUILD
+        // Lê TODOS os arquivos da raiz, pastas e subpastas do repositório (ignora apenas .git e .exe)
+        public static async Task<Dictionary<string, string>> ConsultarArvoreCompletaRepoAsync(
+            string commitSha,
+            string repo,
+            Action<string> aoAvisoFallback = null,
+            Action<int, bool> aoProgressoZip = null)
+        {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+
+            // 1) Tenta API REST git/trees (árvore completa sem filtrar por DeveIgnorarNoModpack)
+            var viaApi = await Task.Run(() =>
+            {
+                var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/git/trees/{commitSha}?recursive=1";
+                    using (var client = CriarWebClient())
+                    {
+                        string json = client.DownloadString(url);
+                        var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                        var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                        if (ObterBool(root, "truncated")) return null;
+
+                        object[] itens = ObterArray(root, "tree");
+                        if (itens == null) return null;
+
+                        foreach (object obj in itens)
+                        {
+                            var item = obj as Dictionary<string, object>;
+                            if (!string.Equals(ObterString(item, "type"), "blob", StringComparison.OrdinalIgnoreCase))
+                                continue;
+
+                            string path = (ObterString(item, "path") ?? "").Replace('\\', '/').TrimStart('/');
+                            string sha = ObterString(item, "sha");
+                            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(sha)) continue;
+                            if (RepoPromotionService.DeveIgnorarNaPromocaoGit(path)) continue;
+
+                            mapa[path] = sha;
+                        }
+                    }
+                    return mapa.Count > 0 ? mapa : null;
+                }
+                catch { return null; }
+            });
+
+            if (viaApi != null)
+                return viaApi;
+
+            // 2) Fallback sem limite via ZIP do commit
+            aoAvisoFallback?.Invoke("API do GitHub indisponível/truncada; lendo árvore completa via ZIP direto...");
+            string zipCache = ObterCaminhoZipCache(nomeRepo, commitSha);
+            if (!File.Exists(zipCache) || new FileInfo(zipCache).Length < 256)
+            {
+                LimparZipsCacheAntigos(nomeRepo, zipCache);
+                string zipParcial = zipCache + ".part";
+                if (File.Exists(zipParcial)) try { File.Delete(zipParcial); } catch { }
+                await BaixarArquivoAsync(ObterUrlZipCommit(commitSha, nomeRepo), zipParcial, aoProgressoZip);
+                if (File.Exists(zipCache)) try { File.Delete(zipCache); } catch { }
+                File.Move(zipParcial, zipCache);
+            }
+
+            lock (CacheLock) { CacheZipPorChave[nomeRepo + "|" + commitSha] = zipCache; }
+
+            return await Task.Run(() =>
+            {
+                var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                using (ZipArchive archive = ZipFile.OpenRead(zipCache))
+                {
+                    foreach (ZipArchiveEntry entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue;
+                        string rel = SyncConfigService.ExtrairCaminhoRelativoDoZip(entry.FullName);
+                        if (string.IsNullOrEmpty(rel)) continue;
+                        rel = rel.Replace('\\', '/').TrimStart('/');
+                        if (RepoPromotionService.DeveIgnorarNaPromocaoGit(rel)) continue;
+
+                        using (var stream = entry.Open())
+                        {
+                            string sha = GameStorageService.CalcularGitBlobSha1(stream, entry.Length);
+                            if (!string.IsNullOrEmpty(sha))
+                                mapa[rel] = sha;
+                        }
+                    }
+                }
+                return mapa;
+            });
+        }
+#endif
 
         private static InfoCommitRemoto TentarConsultarCommitViaAtom(string nomeRepo, string nomeBranch)
         {
@@ -364,6 +473,7 @@ namespace RepoModManager
             var resultado = new ResultadoArvore();
             InfoInstaladorRemoto exeNaPasta = null;
             InfoInstaladorRemoto exeNaRaiz = null;
+            string largeFilesJsonSha = null;
 
             try
             {
@@ -389,11 +499,12 @@ namespace RepoModManager
 
                         if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(sha)) continue;
 
-                        if (RegistrarItemNaArvore(path, sha, resultado.ArquivosMod, ref exeNaPasta, ref exeNaRaiz))
+                        if (RegistrarItemNaArvore(path, sha, resultado.ArquivosMod, ref exeNaPasta, ref exeNaRaiz, ref largeFilesJsonSha))
                             continue;
                     }
 
                     resultado.Instalador = exeNaPasta ?? exeNaRaiz;
+                    resultado.LargeFilesJsonSha = largeFilesJsonSha;
                     resultado.Sucesso = resultado.ArquivosMod.Count > 0 || resultado.Instalador != null;
                 }
             }
@@ -459,6 +570,7 @@ namespace RepoModManager
             var resultado = new ResultadoArvore { VeioDoCacheOuZip = true };
             InfoInstaladorRemoto exeNaPasta = null;
             InfoInstaladorRemoto exeNaRaiz = null;
+            string largeFilesJsonSha = null;
 
             using (ZipArchive archive = ZipFile.OpenRead(caminhoZip))
             {
@@ -471,29 +583,30 @@ namespace RepoModManager
                     if (string.IsNullOrEmpty(rel))
                         continue;
 
+                    bool ehLargeJson = rel.Equals(AppConfig.ArquivoManifestoGrandes, StringComparison.OrdinalIgnoreCase);
+#if STORE_BUILD
+                    if (!ehLargeJson && SyncConfigService.DeveIgnorarNoModpack(rel))
+                        continue;
+#else
                     bool ehCandidatoExe = rel.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
                         (rel.IndexOf('/') < 0 || rel.StartsWith(AppConfig.PastaInstaladorRepo + "/", StringComparison.OrdinalIgnoreCase));
 
-                    if (!ehCandidatoExe && SyncConfigService.DeveIgnorarNoModpack(rel))
+                    if (!ehCandidatoExe && !ehLargeJson && SyncConfigService.DeveIgnorarNoModpack(rel))
                         continue;
+#endif
 
-                    byte[] bytes;
-                    using (var ms = new MemoryStream())
+                    string sha;
                     using (var stream = entry.Open())
-                    {
-                        stream.CopyTo(ms);
-                        bytes = ms.ToArray();
-                    }
-
-                    string sha = GameStorageService.CalcularGitBlobSha1(bytes);
+                        sha = GameStorageService.CalcularGitBlobSha1(stream, entry.Length);
                     if (string.IsNullOrEmpty(sha))
                         continue;
 
-                    RegistrarItemNaArvore(rel, sha, resultado.ArquivosMod, ref exeNaPasta, ref exeNaRaiz);
+                    RegistrarItemNaArvore(rel, sha, resultado.ArquivosMod, ref exeNaPasta, ref exeNaRaiz, ref largeFilesJsonSha);
                 }
             }
 
             resultado.Instalador = exeNaPasta ?? exeNaRaiz;
+            resultado.LargeFilesJsonSha = largeFilesJsonSha;
             resultado.Sucesso = resultado.ArquivosMod.Count > 0 || resultado.Instalador != null;
             return resultado;
         }
@@ -503,8 +616,15 @@ namespace RepoModManager
             string sha,
             Dictionary<string, string> arquivosMod,
             ref InfoInstaladorRemoto exeNaPasta,
-            ref InfoInstaladorRemoto exeNaRaiz)
+            ref InfoInstaladorRemoto exeNaRaiz,
+            ref string largeFilesJsonSha)
         {
+            if (path.Equals(AppConfig.ArquivoManifestoGrandes, StringComparison.OrdinalIgnoreCase))
+            {
+                largeFilesJsonSha = sha;
+                return true;
+            }
+#if !STORE_BUILD
             if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
             {
                 string prefixoInstalador = AppConfig.PastaInstaladorRepo + "/";
@@ -530,6 +650,7 @@ namespace RepoModManager
                     return true;
                 }
             }
+#endif
 
             if (SyncConfigService.DeveIgnorarNoModpack(path))
                 return true;
@@ -541,6 +662,7 @@ namespace RepoModManager
         // ============================================================
         // 4. CHECAGEM DIRETA DO INSTALADOR VIA RAW (300 KB, 0 API CALLS)
         // ============================================================
+#if !STORE_BUILD
         public static async Task<InfoInstaladorRemoto> ConsultarInstaladorDiretoRawAsync(
             string commitSha,
             string repo = AppConfig.GitHubRepo)
@@ -575,6 +697,7 @@ namespace RepoModManager
 
             return null;
         }
+#endif
 
         // ============================================================
         // 5. DOWNLOAD DE ARQUIVOS E REAPROVEITAMENTO DO ZIP EM CACHE
@@ -622,6 +745,79 @@ namespace RepoModManager
 
             string urlZip = ObterUrlZipCommit(commitSha, nomeRepo);
             await BaixarArquivoAsync(urlZip, destino, aoProgresso);
+        }
+
+        public static async Task ObterOuBaixarZipCommitComTelemetriaAsync(
+            string commitSha,
+            string repo,
+            string destino,
+            Action<int, bool, long, long, double> aoProgresso)
+        {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+            string chave = nomeRepo + "|" + commitSha;
+            string emCache = null;
+
+            lock (CacheLock)
+            {
+                CacheZipPorChave.TryGetValue(chave, out emCache);
+            }
+
+            if (string.IsNullOrEmpty(emCache))
+            {
+                string candidato = ObterCaminhoZipCache(nomeRepo, commitSha);
+                if (File.Exists(candidato) && new FileInfo(candidato).Length >= 256)
+                    emCache = candidato;
+            }
+
+            if (!string.IsNullOrEmpty(emCache) && File.Exists(emCache))
+            {
+                long tam = new FileInfo(emCache).Length;
+                aoProgresso?.Invoke(100, false, tam, tam, 0);
+                await Task.Run(() => File.Copy(emCache, destino, true));
+                return;
+            }
+
+            string urlZip = ObterUrlZipCommit(commitSha, nomeRepo);
+            await BaixarArquivoComTelemetriaAsync(urlZip, destino, aoProgresso);
+        }
+
+        public static async Task BaixarArquivoComTelemetriaAsync(
+            string url,
+            string destino,
+            Action<int, bool, long, long, double> aoProgresso)
+        {
+            var tcs = new TaskCompletionSource<bool>();
+
+            using (var client = CriarWebClient())
+            {
+                var swIntervalo = Stopwatch.StartNew();
+                var swTotal = Stopwatch.StartNew();
+
+                client.DownloadProgressChanged += (s, e) =>
+                {
+                    if (swIntervalo.ElapsedMilliseconds < 180 && e.ProgressPercentage < 100)
+                        return;
+                    swIntervalo.Restart();
+
+                    double seg = Math.Max(0.1, swTotal.Elapsed.TotalSeconds);
+                    double bps = e.BytesReceived / seg;
+
+                    if (e.TotalBytesToReceive > 0)
+                        aoProgresso?.Invoke(Math.Min(100, e.ProgressPercentage), false, e.BytesReceived, e.TotalBytesToReceive, bps);
+                    else
+                        aoProgresso?.Invoke(0, true, e.BytesReceived, 0, bps);
+                };
+
+                client.DownloadFileCompleted += (s, e) =>
+                {
+                    if (e.Error != null) tcs.TrySetException(e.Error);
+                    else if (e.Cancelled) tcs.TrySetCanceled();
+                    else tcs.TrySetResult(true);
+                };
+
+                client.DownloadFileAsync(new Uri(url), destino);
+                await tcs.Task;
+            }
         }
 
         public static async Task BaixarArquivoAsync(string url, string destino, Action<int, bool> aoProgresso)
@@ -701,10 +897,18 @@ namespace RepoModManager
                 if (!File.Exists(caminho)) return null;
 
                 var resultado = new ResultadoArvore { VeioDoCacheOuZip = true };
+                bool formatoV3 = false;
                 foreach (string linha in File.ReadAllLines(caminho, Encoding.UTF8))
                 {
                     if (string.IsNullOrWhiteSpace(linha)) continue;
+                    if (linha == "V3") { formatoV3 = true; continue; }
+                    if (linha.StartsWith("LARGEJSON|", StringComparison.Ordinal))
+                    {
+                        resultado.LargeFilesJsonSha = linha.Substring("LARGEJSON|".Length).Trim();
+                        continue;
+                    }
 
+#if !STORE_BUILD
                     if (linha.StartsWith("EXE|", StringComparison.Ordinal))
                     {
                         string[] p = linha.Split('|');
@@ -718,7 +922,9 @@ namespace RepoModManager
                             };
                         }
                     }
-                    else if (linha.StartsWith("FILE|", StringComparison.Ordinal))
+                    else
+#endif
+                    if (linha.StartsWith("FILE|", StringComparison.Ordinal))
                     {
                         string[] p = linha.Split('|');
                         if (p.Length >= 3 && !string.IsNullOrEmpty(p[1]) && !string.IsNullOrEmpty(p[2]))
@@ -726,6 +932,7 @@ namespace RepoModManager
                     }
                 }
 
+                if (!formatoV3) return null;
                 resultado.Sucesso = resultado.ArquivosMod.Count > 0 || resultado.Instalador != null;
                 return resultado.Sucesso ? resultado : null;
             }
@@ -755,11 +962,16 @@ namespace RepoModManager
                     }
                 }
 
-                var linhas = new List<string>(arvore.ArquivosMod.Count + 2);
+                var linhas = new List<string>(arvore.ArquivosMod.Count + 4);
+                linhas.Add("V3");
+                if (!string.IsNullOrEmpty(arvore.LargeFilesJsonSha))
+                    linhas.Add("LARGEJSON|" + arvore.LargeFilesJsonSha);
+#if !STORE_BUILD
                 if (arvore.Instalador != null)
                 {
                     linhas.Add($"EXE|{arvore.Instalador.Path}|{arvore.Instalador.FileName}|{arvore.Instalador.Sha}");
                 }
+#endif
 
                 foreach (var kv in arvore.ArquivosMod)
                 {

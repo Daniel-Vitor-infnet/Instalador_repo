@@ -6,12 +6,18 @@
     <ApplicationIcon>icone.ico</ApplicationIcon>
     <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
     <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
-    <Version>5.2.0</Version>
-    <AssemblyVersion>5.2.0</AssemblyVersion>
-    <FileVersion>5.2.0</FileVersion>
+    <Version>10.5.0</Version>
+    <AssemblyVersion>10.5.0</AssemblyVersion>
+    <FileVersion>10.5.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="System.IO.Compression" />

@@ -1,0 +1,14 @@
+D:\Drive\Backup_PC\Games\REPO\Instalador\bin\Store\Release\net48\RepoModManager.exe.config
+D:\Drive\Backup_PC\Games\REPO\Instalador\bin\Store\Release\net48\RepoModManager.exe
+D:\Drive\Backup_PC\Games\REPO\Instalador\bin\Store\Release\net48\RepoModManager.pdb
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.csproj.AssemblyReference.cache
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.GeneratedMSBuildEditorConfig.editorconfig
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.AssemblyInfoInputs.cache
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.AssemblyInfo.cs
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.csproj.CoreCompileInputs.cache
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.sourcelink.json
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.exe
+D:\Drive\Backup_PC\Games\REPO\Instalador\obj\Store\Release\net48\net48\RepoModManager.pdb
+D:\Drive\Backup_PC\Games\REPO\RepoModManager.Package\obj_store\bin\RepoModManager.exe.config
+D:\Drive\Backup_PC\Games\REPO\RepoModManager.Package\obj_store\bin\RepoModManager.exe
+D:\Drive\Backup_PC\Games\REPO\RepoModManager.Package\obj_store\bin\RepoModManager.pdb

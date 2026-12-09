@@ -1,27 +1,101 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace RepoModManager
 {
     internal static class Program
     {
+        private const string MutexInstanciaUnica = "Local\\RepoModManager_NoobSupremo_SingleInstance";
+        private const int SW_RESTORE = 9;
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
         [STAThread]
         private static void Main(string[] args)
         {
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
+            bool ehPosUpdate = args != null && Array.Exists(
+                args,
+                a => string.Equals(a, "--limpar-antigo", StringComparison.OrdinalIgnoreCase));
 
-            using (var controller = new ModManagerController(args))
+            using (var mutex = new Mutex(false, MutexInstanciaUnica))
             {
-                Application.Run(new UiModernoSidebarForm(controller));
+                bool adquiriu = false;
+                try
+                {
+                    // No reinício pós auto-update espera até 4,5s o .exe antigo encerrar
+                    adquiriu = mutex.WaitOne(ehPosUpdate ? 4500 : 0, false);
+                }
+                catch (AbandonedMutexException)
+                {
+                    adquiriu = true;
+                }
+
+                if (!adquiriu)
+                {
+                    AtivarJanelaExistente();
+                    return;
+                }
+
+                try
+                {
+                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+
+                    using (var controller = new ModManagerController(args))
+                    {
+                        Application.Run(new UiModernoSidebarForm(controller));
+                    }
+                }
+                finally
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
             }
+        }
+
+        private static void AtivarJanelaExistente()
+        {
+            try
+            {
+                using (Process atual = Process.GetCurrentProcess())
+                {
+                    foreach (Process p in Process.GetProcessesByName(atual.ProcessName))
+                    {
+                        try
+                        {
+                            if (p.Id == atual.Id) continue;
+                            IntPtr hWnd = p.MainWindowHandle;
+                            if (hWnd != IntPtr.Zero)
+                            {
+                                if (IsIconic(hWnd))
+                                    ShowWindow(hWnd, SW_RESTORE);
+                                SetForegroundWindow(hWnd);
+                                return;
+                            }
+                        }
+                        catch { }
+                        finally { p.Dispose(); }
+                    }
+                }
+            }
+            catch { }
         }
     }
 
@@ -55,23 +129,35 @@ namespace RepoModManager
         public const string SteamAppId = "3241660";
         public const string PastaBepInEx = "BepInEx";
         public const string PastaNoobSupremo = "NoobSupremo";
+        public const string PastaNoobLog = "NoobLog";
+        public const string ArquivoNoobLog = "NoobLog.log";
+        public const string ArquivoLogsConfig = "LogsConfig.txt";
+        public const string ArquivoPackManifest = "pack_manifest.json";
+        public const string PastaNoobPerforme = "NoobPerforme";
+        public const string ArquivoNoobPerformeConfig = "NoobPerformeConfig.txt";
+        public const string ArquivoNoobPerformeConfigLegado = "NoobPerfomeConfig.txt";
         public const string PastaAdmin = "Admin";
         public const string PastaCheckPublic = "Check Public";
         public const string PastaCheckPublicPrivado = "Privado"; // Legado (mantido só para migração segura)
         public const string PastaModsPrivados = "_Mods_Privados";
         public const string ArquivoListaPublico = "Publico.txt";
+        public const string ArquivoNetRules = "net_rules.dat";
+        public const string ArquivoConfigPreservadaReset = "camerin.REPOLAST.cfg";
         public const string ArquivoEstado = "estado.txt";
 
         public const string ArquivoMarcadorNosso = ".modpack_grupo";
         public const string ArquivoMarcadorBeta = ".modpack_beta";
         public const string ArquivoMarcadorBase = ".modpack_base_vazia";
-        public const string PastaNossoOff = "_Modpack_Grupo_OFF";
+        public const string PastaNossoOff = "_Modpack_NoobSupremo_OFF";
+        public const string PastaNossoOffLegado = "_Modpack_Grupo_OFF";
         public const string PastaBackupAmigo = "_Mods_Amigo_Backup";
         public const string PastaBackupEstavel = "_Modpack_Estavel_Backup";
         public const string PastaBackupBeta = "_Modpack_Beta_Backup";
         public const string PastaDadosInternos = "_Modpack_Dados";
         public const string ArquivoManifesto = "manifest.txt";
-        public const string PastaConfigBase = "ConfigBase";
+        public const string PastaArquivosGrandesRepo = "ArquivosGrandes";
+        public const string ArquivoManifestoGrandes = "large_files.json";
+        public const string ArquivoManifestoGrandesLocal = "large_manifest.txt";
         public const string ArquivoLog = "_Modpack_Log.txt";
 
         public const int LimiteArquivosDownloadIndividual = 25;
@@ -105,17 +191,41 @@ namespace RepoModManager
             "beta_session.dat"
         );
 
+#if !STORE_BUILD
         public static readonly string CaminhoConfigRepoEstavelLocal = Path.Combine(
             PastaDadosAppLocal,
             "caminho_repo_estavel.txt"
         );
+#endif
 
         public static readonly string CaminhoModoGraficoGlobal = Path.Combine(
             PastaDadosAppLocal,
             "modo_grafico.txt"
         );
 
+        public static readonly string CaminhoLogsGlobal = Path.Combine(
+            PastaDadosAppLocal,
+            "logs_diagnostico.txt"
+        );
+
+        public static readonly string CaminhoReset1Global = Path.Combine(
+            PastaDadosAppLocal,
+            "reset_1.txt"
+        );
+
+        public static readonly string CaminhoNetRulesGlobal = Path.Combine(
+            PastaDadosAppLocal,
+            "net_rules.dat"
+        );
+
+#if !STORE_BUILD
+        public static readonly string CaminhoConfigRepoBetaLocal = Path.Combine(
+            PastaDadosAppLocal,
+            "caminho_repo_beta.txt"
+        );
+        public const string PastaRepoBetaPadrao = @"D:\Drive\Backup_PC\Games\REPO\repo_mods_git_beta";
         public const string PastaRepoEstavelPadrao = @"D:\Drive\Backup_PC\Games\REPO\repo_mods_git";
+#endif
 
         public static bool ValidarSenhaAdmin(string senhaDigitada)
         {
@@ -262,7 +372,7 @@ namespace RepoModManager
 
         public static readonly HashSet<string> ArquivosIgnoradosRepo = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".gitignore", ".gitattributes", "README.md", "LICENSE"
+            ".gitignore", ".gitattributes", "README.md", "LICENSE", ArquivoManifestoGrandes
         };
 
         private static string ObterVersaoDoProjeto()

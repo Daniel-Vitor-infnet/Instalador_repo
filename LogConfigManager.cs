@@ -43,10 +43,34 @@ namespace RepoModManager
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         public static string GetConfigDir(string gameRootDir) =>
-            Path.Combine(gameRootDir, "BepInEx", "config");
+            RepoPaths.De(gameRootDir).Config;
 
         public static string GetRulesTxtPath(string gameRootDir) =>
-            Path.Combine(gameRootDir, "BepInEx", "config", "LogsConfig.txt");
+            RepoPaths.De(gameRootDir).LogsConfigTxt;
+
+        public static string GetPerformanceRulesTxtPath(string gameRootDir) =>
+            RepoPaths.De(gameRootDir).ResolverNoobPerformeConfigTxt();
+
+        private static string ResolverCaminhoCfgSeguro(string bepInExConfigDir, string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName) || string.IsNullOrWhiteSpace(bepInExConfigDir))
+                return null;
+
+            string norm = fileName.Trim().Replace('/', '\\').TrimStart('\\');
+            const string pref = @"BepInEx\config\";
+            if (norm.StartsWith(pref, StringComparison.OrdinalIgnoreCase))
+                norm = norm.Substring(pref.Length);
+
+            if (string.IsNullOrWhiteSpace(norm) || Path.IsPathRooted(norm))
+                return null;
+
+            string configFull = Path.GetFullPath(bepInExConfigDir);
+            string bepInExRoot = Path.GetDirectoryName(configFull.TrimEnd('\\')) ?? configFull;
+            if (!bepInExRoot.EndsWith("\\")) bepInExRoot += "\\";
+
+            string completo = Path.GetFullPath(Path.Combine(configFull, norm));
+            return completo.StartsWith(bepInExRoot, StringComparison.OrdinalIgnoreCase) ? completo : null;
+        }
 
         public static List<LogConfigRule> LoadRules(string rulesTxtPath)
         {
@@ -119,8 +143,8 @@ namespace RepoModManager
 
             foreach (var group in GroupByFile(rules))
             {
-                string cfgPath = Path.Combine(bepInExConfigDir, group.Key);
-                if (!File.Exists(cfgPath))
+                string cfgPath = ResolverCaminhoCfgSeguro(bepInExConfigDir, group.Key);
+                if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
                     continue;
 
                 string[] lines;
@@ -158,13 +182,61 @@ namespace RepoModManager
                 return new LogConfigApplyResult
                 {
                     Success = false,
-                    Summary = "LogsConfig.txt nao encontrado em BepInEx\\config (pulando ajuste automatico)."
+                    Summary = "LogsConfig.txt nao encontrado em BepInEx\\NoobSupremo\\NoobLog (pulando ajuste automatico)."
                 };
             }
 
-            var state = InspectState(configDir, rulesTxt);
-            bool keepFullLogs = state.ToggleRulesMatchedOnDisk > 0 && state.IsFullLogsEnabled;
-            return ApplyLogsMode(configDir, rulesTxt, enableFullLogs: keepFullLogs);
+            EstadoLocal estado = EstadoLocalService.Ler(gameRootDir);
+
+            // Se existir preferencia global de logs, prioriza para manter canais sincronizados
+            bool? logsGlobal = EstadoLocalService.ObterLogsGlobal();
+            bool enableFullLogs = logsGlobal ?? (estado.TemChaveLogsCompletos && estado.LogsCompletos);
+
+            var result = ApplyLogsMode(configDir, rulesTxt, enableFullLogs);
+            if (result.Success && (!estado.TemChaveLogsCompletos || (logsGlobal.HasValue && estado.LogsCompletos != logsGlobal.Value)))
+            {
+                EstadoLocalService.Atualizar(gameRootDir, e =>
+                {
+                    e.LogsCompletos = enableFullLogs;
+                    e.TemChaveLogsCompletos = true;
+                });
+            }
+
+            return result;
+        }
+
+        public static LogConfigApplyResult ApplyPerformancePreset(string gameRootDir, ModoGrafico modo)
+        {
+            if (!PackManifestService.PerfilUsaPresetPerforme(gameRootDir, modo, out bool usarDesempenho))
+            {
+                return new LogConfigApplyResult
+                {
+                    Success = true,
+                    Summary = "Preset NoobPerforme não aplicável ao modo " + GraficoService.RotuloModo(modo) + "."
+                };
+            }
+
+            string configDir = GetConfigDir(gameRootDir);
+            string rulesTxt = GetPerformanceRulesTxtPath(gameRootDir);
+
+            if (!File.Exists(rulesTxt))
+            {
+                return new LogConfigApplyResult
+                {
+                    Success = false,
+                    Summary = "NoobPerformeConfig.txt não encontrado em BepInEx\\NoobSupremo\\NoobPerforme (pulando ajuste de configs)."
+                };
+            }
+
+            var res = ApplyLogsMode(configDir, rulesTxt, enableFullLogs: usarDesempenho);
+            if (res.Success)
+            {
+                string rotulo = GraficoService.RotuloModo(modo);
+                res.Summary =
+                    $"NoobPerformeConfig ({rotulo}) aplicado | {res.KeysUpdated} chave(s) em {res.FilesModified} arquivo(s) " +
+                    $"({res.KeysAlreadyMatching} já estavam ok, {res.RulesSkipped} ignorada(s)).";
+            }
+            return res;
         }
 
         public static LogConfigApplyResult ApplyLogsMode(string bepInExConfigDir, string rulesTxtPath, bool enableFullLogs)
@@ -193,27 +265,25 @@ namespace RepoModManager
                 return result;
             }
 
-            try
-            {
-                Directory.CreateDirectory(bepInExConfigDir);
-            }
-            catch (Exception ex)
+            if (!Directory.Exists(bepInExConfigDir))
             {
                 result.Success = false;
-                result.Summary = $"Nao foi possivel criar BepInEx\\config: {ex.Message}";
+                result.Summary = "Pasta BepInEx\\config ainda não existe.";
                 return result;
             }
 
             foreach (var group in GroupByFile(rules))
             {
-                string cfgPath = Path.Combine(bepInExConfigDir, group.Key);
-                bool fileExists = File.Exists(cfgPath);
+                string cfgPath = ResolverCaminhoCfgSeguro(bepInExConfigDir, group.Key);
+                if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
+                {
+                    result.RulesSkipped += group.Value.Count;
+                    continue;
+                }
 
                 try
                 {
-                    var lines = fileExists
-                        ? new List<string>(File.ReadAllLines(cfgPath, Encoding.UTF8))
-                        : new List<string>();
+                    var lines = new List<string>(File.ReadAllLines(cfgPath, Encoding.UTF8));
                     bool fileChanged = false;
 
                     foreach (var rule in group.Value)
@@ -251,8 +321,6 @@ namespace RepoModManager
                     {
                         File.WriteAllLines(cfgPath, lines, Utf8NoBom);
                         result.FilesModified++;
-                        if (!fileExists)
-                            result.FilesCreated++;
                     }
                 }
                 catch (Exception ex)

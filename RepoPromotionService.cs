@@ -108,6 +108,24 @@ namespace RepoModManager
             return true;
         }
 
+        public static bool DeveIgnorarNaPromocaoGit(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            if (norm.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // Protege qualquer executável (.exe) na raiz ou em subpastas (ex.: Instalador/RepoModManager.exe)
+            if (norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
         public static PlanoPromocaoBeta CalcularPlanoPromocao(
             string pastaRepoEstavel,
             InfoCommitRemoto commitBeta,
@@ -129,7 +147,7 @@ namespace RepoModManager
                 string relWin = GameStorageService.ObterCaminhoRelativo(pastaRepoEstavel, arquivoDisco);
                 string rel = relWin.Replace('\\', '/');
 
-                if (SyncConfigService.DeveIgnorarNoModpack(rel))
+                if (DeveIgnorarNaPromocaoGit(rel))
                 {
                     plano.ProtegidosIgnorados++;
                     continue;
@@ -142,7 +160,7 @@ namespace RepoModManager
             foreach (var par in arquivosBeta.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
             {
                 string rel = par.Key.Replace('\\', '/');
-                if (SyncConfigService.DeveIgnorarNoModpack(rel))
+                if (DeveIgnorarNaPromocaoGit(rel))
                     continue;
 
                 string shaBeta = par.Value;
@@ -274,7 +292,7 @@ namespace RepoModManager
                                     if (string.IsNullOrEmpty(rel) || !conjunto.Contains(rel))
                                         continue;
 
-                                    if (SyncConfigService.DeveIgnorarNoModpack(rel))
+                                    if (DeveIgnorarNaPromocaoGit(rel))
                                         continue;
 
                                     using (var ms = new MemoryStream())
@@ -304,7 +322,7 @@ namespace RepoModManager
                 {
                     foreach (string relRem in plano.Removidos)
                     {
-                        if (SyncConfigService.DeveIgnorarNoModpack(relRem))
+                        if (DeveIgnorarNaPromocaoGit(relRem))
                             continue;
 
                         string caminho = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, relRem);
@@ -315,9 +333,14 @@ namespace RepoModManager
                         }
                     }
 
-                    string pastaBep = Path.Combine(plano.PastaRepoEstavel, AppConfig.PastaBepInEx);
-                    if (Directory.Exists(pastaBep))
-                        GameStorageService.LimparPastasVazias(pastaBep);
+                    foreach (string sub in Directory.GetDirectories(plano.PastaRepoEstavel))
+                    {
+                        if (Path.GetFileName(sub).Equals(".git", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        GameStorageService.LimparPastasVazias(sub);
+                        GameStorageService.RemoverPastaSeVazia(sub);
+                    }
                 });
             }
         }
@@ -394,39 +417,8 @@ namespace RepoModManager
             string corpoCommit,
             Action<string, string> aoLog)
         {
-            // 1. Stage somente nos arquivos/pastas do modpack afetados (nunca arrasta .exe ou lixo não-modpack)
-            var alvosStage = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (Directory.Exists(Path.Combine(pastaRepoEstavel, AppConfig.PastaBepInEx)))
-                alvosStage.Add(AppConfig.PastaBepInEx);
-
-            if (plano != null)
-            {
-                foreach (string rel in plano.Adicionados.Concat(plano.ModificadosMod).Concat(plano.ModificadosConfig).Concat(plano.Removidos))
-                {
-                    if (!rel.StartsWith(AppConfig.PastaBepInEx + "/", StringComparison.OrdinalIgnoreCase))
-                        alvosStage.Add(rel);
-                }
-            }
-            else
-            {
-                foreach (string raiz in AppConfig.ArquivosRaizMod)
-                {
-                    if (File.Exists(Path.Combine(pastaRepoEstavel, raiz)))
-                        alvosStage.Add(raiz);
-                }
-            }
-
-            if (alvosStage.Count == 0)
-            {
-                return new ResultadoComandoGit
-                {
-                    ExitCode = 0,
-                    StdOut = "Nenhum caminho do modpack encontrado para stage."
-                };
-            }
-
-            string argsAdd = "add -A -- " + string.Join(" ", alvosStage.Select(a => "\"" + a + "\""));
-            var addRes = ExecutarGit(pastaRepoEstavel, argsAdd);
+            // 1. Stage de TODA a raiz do repositório (pastas, subpastas, adições, edições e remoções), exceto .exe
+            var addRes = ExecutarGit(pastaRepoEstavel, "add -A -- . \":(exclude)*.exe\"");
             if (!addRes.Sucesso)
                 return addRes;
 
