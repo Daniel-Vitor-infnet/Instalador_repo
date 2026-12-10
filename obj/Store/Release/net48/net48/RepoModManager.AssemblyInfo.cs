@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("RepoModManager")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("12.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("12.0.0+28e7c421829718f67fd984ff7256bc1dd2842b05")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("12.0.0+914105147bbec59adbf6b5bc4d9dc5dfafab03ca")]
 [assembly: System.Reflection.AssemblyProductAttribute("Gerenciador de Mods REPO - NoobSupremo")]
 [assembly: System.Reflection.AssemblyTitleAttribute("Gerenciador de Mods - R.E.P.O. (NoobSupremo)")]
 [assembly: System.Reflection.AssemblyVersionAttribute("12.0.0")]

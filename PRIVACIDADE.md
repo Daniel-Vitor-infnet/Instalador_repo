@@ -1,6 +1,6 @@
 # Política de Privacidade — RepoModManager (NoobSupremo)
 
-**Última atualização:** 08/12/2026
+**Última atualização:** 10/12/2026
 
 Esta Política de Privacidade descreve como o aplicativo **RepoModManager** (desenvolvido por NoobSupremo) lida com informações, permissões do sistema e conexões de rede.
 
@@ -85,4 +85,3 @@ Esta Política de Privacidade pode ser atualizada periodicamente para refletir m
 ## 10. Contato
 Em caso de dúvidas, solicitações ou questões relacionadas à privacidade, entre em contato pelos canais oficiais do projeto:
 - **Repositório / Suporte (GitHub):** https://github.com/Daniel-Vitor-infnet/repo_mods/issues
-- **E-mail de contato:** *(opcional — adicione seu e-mail de suporte aqui antes de publicar)*

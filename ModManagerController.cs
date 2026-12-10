@@ -1248,6 +1248,10 @@ namespace RepoModManager
 
         public void AbrirEditarWhitelistHost(IWin32Window owner = null)
         {
+#if STORE_BUILD
+            AvisoInterno("Função apenas do .exe oficial", "A Whitelist do Host (ADM) está disponível apenas no executável (.exe) oficial.");
+            return;
+#else
             if (EstaOcupado)
             {
                 AvisoInterno("Aguarde", "Aguarde a operação atual terminar antes de abrir esta janela.");
@@ -1270,6 +1274,7 @@ namespace RepoModManager
             {
                 Log("ERRO", "Não foi possível abrir " + AppConfig.ArquivoWhitelistHost + ": " + ex.Message, Color.Salmon);
             }
+#endif
         }
 
         public void AbrirEditarListaPublico(IWin32Window owner = null)
@@ -3679,6 +3684,10 @@ namespace RepoModManager
 
         public void AbrirEstadoTxtAdmin(IWin32Window owner)
         {
+#if STORE_BUILD
+            AvisoInterno("Função apenas do .exe oficial", "O editor de estado.txt (ADM) está disponível apenas no executável (.exe) oficial.");
+            return;
+#else
             if (EstaOcupado) return;
             if (!ModoAdmin) return;
             if (string.IsNullOrEmpty(_pastaJogo))
@@ -3698,6 +3707,7 @@ namespace RepoModManager
             {
                 AvisoInterno("Erro", "Não foi possível abrir estado.txt:\n" + ex.Message);
             }
+#endif
         }
 
         // ============================================================
