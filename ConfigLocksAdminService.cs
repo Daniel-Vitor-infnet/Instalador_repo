@@ -679,6 +679,7 @@ namespace RepoModManager
             => (!string.IsNullOrEmpty(s) && s[0] == '\uFEFF') ? s.Substring(1) : (s ?? "");
     }
 
+#if !STORE_BUILD
     // =========================================================================
     // EDITOR VISUAL: REPO BETA LOCAL + BUSCA POR CHAVE NO CONFIG ATUAL + AVISO GIT
     // =========================================================================
@@ -1395,4 +1396,5 @@ namespace RepoModManager
         private static ModernButton CriarBtn(string txt, Point loc, Size sz, Color fill, Color border)
             => new ModernButton { Text = txt, Location = loc, Size = sz, FillColor = fill, BorderColor = border, Font = new Font("Segoe UI", 8.25F, FontStyle.Bold) };
     }
+#endif
 }

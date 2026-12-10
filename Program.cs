@@ -223,6 +223,10 @@ namespace RepoModManager
             PastaDadosAppLocal,
             "caminho_repo_beta.txt"
         );
+        public static readonly string CaminhoMigracaoIrrelevantes = Path.Combine(
+            PastaDadosAppLocal,
+            "migracao_irrelevantes.txt"
+        );
         public const string PastaRepoBetaPadrao = @"D:\Drive\Backup_PC\Games\REPO\repo_mods_git_beta";
         public const string PastaRepoEstavelPadrao = @"D:\Drive\Backup_PC\Games\REPO\repo_mods_git";
 #endif
@@ -288,8 +292,10 @@ namespace RepoModManager
 
         public static TipoAcesso ObterSessaoSalva()
         {
+#if !STORE_BUILD
             if (VerificarSessaoAdminSalva())
                 return TipoAcesso.Admin;
+#endif
             if (VerificarSessaoBetaSalva())
                 return TipoAcesso.Beta;
             return TipoAcesso.Nenhum;

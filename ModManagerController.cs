@@ -642,6 +642,13 @@ namespace RepoModManager
 
             if (AppConfig.ValidarSenhaAdmin(digitada))
             {
+#if STORE_BUILD
+                Log("AVISO", "Acesso Administrador (Host) disponível apenas na versão .exe oficial.", Color.Gold);
+                AvisoInterno(
+                    "Função apenas do .exe oficial",
+                    "O painel de Administrador (Host) está disponível apenas no executável (.exe) oficial.\n\nNa versão da Microsoft Store você pode usar normalmente o modo Jogador e o acesso Beta Tester.");
+                return;
+#else
                 AppConfig.SalvarSessaoAdmin();
                 _acessoAtual = TipoAcesso.Admin;
                 NotificarEstado();
@@ -652,6 +659,7 @@ namespace RepoModManager
                     await TentarAutoCarimbarAdminAsync();
                 });
                 return;
+#endif
             }
 
             if (AppConfig.ValidarSenhaBeta(digitada))
@@ -722,9 +730,9 @@ namespace RepoModManager
         {
 #if STORE_BUILD
             bool abrirLoja = await ConfirmarInternoAsync(
-                "Atualizações via Microsoft Store",
-                "Esta versão é gerenciada pela Microsoft Store.\n\nAs atualizações do aplicativo são baixadas automaticamente pela Loja do Windows.\n\nDeseja abrir a página de atualizações da Microsoft Store agora?",
-                "Abrir Loja", "Fechar");
+                "Função apenas do .exe oficial",
+                "A atualização direta do executável está disponível apenas no .exe oficial.\n\nNesta versão da Microsoft Store, as atualizações do aplicativo são baixadas automaticamente pela Loja do Windows.\n\nDeseja abrir a página de atualizações da Microsoft Store agora?",
+                "Abrir Microsoft Store", "Fechar");
             if (abrirLoja)
             {
                 try
@@ -836,6 +844,10 @@ namespace RepoModManager
         public Task CarimbarNetSyncAdminAsync(IWin32Window owner) => ExecutarComTravaAsync(() => CarimbarNetSyncInternoAsync(owner), owner, "Carimbando net_sync.dat");
         public void AbrirEditorTravasConfigAdmin(IWin32Window owner = null)
         {
+#if STORE_BUILD
+            AvisoInterno("Função apenas do .exe oficial", "As Travas de Config (ADM) estão disponíveis apenas no executável (.exe) oficial.");
+            return;
+#else
             if (EstaOcupado)
             {
                 AvisoInterno("Aguarde", "Aguarde a operação atual terminar antes de abrir esta janela.");
@@ -857,9 +869,14 @@ namespace RepoModManager
             {
                 Log("ERRO", "Não foi possível abrir o gerenciador de travas de config: " + ex.Message, Color.Salmon);
             }
+#endif
         }
         public Task AbrirMigracaoCanalAdminAsync(IWin32Window owner)
         {
+#if STORE_BUILD
+            AvisoInterno("Função apenas do .exe oficial", "A migração de canais (ADM) está disponível apenas no executável (.exe) oficial.");
+            return Task.CompletedTask;
+#else
             if (!ModoAdmin) return Task.CompletedTask;
             if (EstaOcupado)
             {
@@ -867,8 +884,10 @@ namespace RepoModManager
                 return Task.CompletedTask;
             }
             return ExecutarComTravaAsync(() => MigrarCanalAdminInternoAsync(owner), owner, "Migrando Configs entre Canais");
+#endif
         }
 
+#if !STORE_BUILD
         private async Task MigrarCanalAdminInternoAsync(IWin32Window owner)
         {
             if (!ModoAdmin) return;
@@ -1108,14 +1127,22 @@ namespace RepoModManager
 
             return res;
         }
+#endif
         public Task AuditarPackAdminAsync(IWin32Window owner)
-            => ExecutarComTravaAsync(() => AuditarPackAdminInternoAsync(owner), owner, "Auditando integridade do ModPack");
+        {
+#if STORE_BUILD
+            AvisoInterno("Função apenas do .exe oficial", "A auditoria de ModPack (ADM) está disponível apenas no executável (.exe) oficial.");
+            return Task.CompletedTask;
+#else
+            return ExecutarComTravaAsync(() => AuditarPackAdminInternoAsync(owner), owner, "Auditando integridade do ModPack");
+#endif
+        }
         public Task PromoverBetaParaEstavelGitAsync(IWin32Window owner)
         {
 #if STORE_BUILD
             AvisoInterno(
-                "Apenas versão original exe",
-                "A promoção Beta → Estável via Git local está disponível apenas no executável original.");
+                "Função apenas do .exe oficial",
+                "A promoção Beta → Estável via Git local está disponível apenas no executável (.exe) oficial.");
             return Task.CompletedTask;
 #else
             return ExecutarComTravaAsync(() => PromoverBetaInternoAsync(owner), owner, "Promovendo Beta → Estável (Git)");
@@ -1247,6 +1274,10 @@ namespace RepoModManager
 
         public void AbrirEditarListaPublico(IWin32Window owner = null)
         {
+#if STORE_BUILD
+            AvisoInterno("Função apenas do .exe oficial", "O gerenciador de Modo Público está disponível apenas no executável (.exe) oficial.");
+            return;
+#else
             if (EstaOcupado)
             {
                 AvisoInterno("Aguarde", "Aguarde a operação atual terminar antes de abrir esta janela.");
@@ -1271,6 +1302,7 @@ namespace RepoModManager
             {
                 Log("ERRO", "Não foi possível abrir o gerenciador de Publico.txt: " + ex.Message, Color.Salmon);
             }
+#endif
         }
 
         // ============================================================
@@ -2895,11 +2927,31 @@ namespace RepoModManager
             ModoGrafico atual = GraficoService.ObterModo(_pastaJogo);
             if (atual == alvo)
             {
-                Log("GRÁFICO", "O modo " + GraficoService.RotuloModo(alvo) + " já está ativo.", Color.Silver);
-                RegistrarConclusao("Já está ativo",
-                    $"O perfil gráfico {GraficoService.RotuloModo(alvo)} já está ativo no seu jogo.",
-                    sucesso: true);
-                return;
+                bool discoConfere = await Task.Run(() => GraficoService.PastaAtivaConfereComModo(_pastaJogo, alvo));
+                if (discoConfere)
+                {
+                    GraficoService.SalvarPreferenciaGlobal(alvo);
+                    if (PackManifestService.PerfilUsaPresetPerforme(_pastaJogo, alvo, out _))
+                    {
+                        var perfRes = await Task.Run(() => LogConfigManager.ApplyPerformancePreset(_pastaJogo, alvo));
+                        if (perfRes.KeysUpdated > 0 || perfRes.FilesCreated > 0)
+                        {
+                            Log("GRÁFICO", perfRes.Summary, Color.LightGreen);
+                            RegistrarConclusao("Perfil Revalidado!",
+                                $"O perfil {GraficoService.RotuloModo(alvo)} já estava ativo e suas configurações do NoobPerforme foram atualizadas.\n\n{perfRes.Summary}",
+                                sucesso: true);
+                            return;
+                        }
+                    }
+
+                    Log("GRÁFICO", "O modo " + GraficoService.RotuloModo(alvo) + " já está ativo.", Color.Silver);
+                    RegistrarConclusao("Já está ativo",
+                        $"O perfil gráfico {GraficoService.RotuloModo(alvo)} já está ativo no seu jogo.",
+                        sucesso: true);
+                    return;
+                }
+
+                Log("GRÁFICO", $"Perfil {GraficoService.RotuloModo(alvo)} estava incompleto no disco — reaplicando arquivos...", Color.Orange);
             }
 
             Log("GRÁFICO", "--- MODO GRÁFICO: " + GraficoService.RotuloModo(atual) + " -> " + GraficoService.RotuloModo(alvo) + " ---", Color.Orange);
@@ -2997,6 +3049,7 @@ namespace RepoModManager
             return false;
         }
 
+#if !STORE_BUILD
         private async Task AuditarPackAdminInternoAsync(IWin32Window owner)
         {
             if (!ModoAdmin) return;
@@ -3017,6 +3070,7 @@ namespace RepoModManager
             using (var dlg = new FormAuditoriaPack(relatorio, modoPreFlight: false))
                 dlg.ShowDialog(owner);
         }
+#endif
 
 #if !STORE_BUILD
         private async Task PromoverBetaInternoAsync(IWin32Window owner)

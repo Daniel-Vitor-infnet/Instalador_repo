@@ -826,6 +826,9 @@ namespace RepoModManager
             Dictionary<string, string> arquivosGitEstavel,
             Action<string, string> aoLog = null)
         {
+#if STORE_BUILD
+            return 0;
+#else
             if (string.IsNullOrEmpty(pastaOrigemBeta) || !Directory.Exists(pastaOrigemBeta))
                 return 0;
 
@@ -844,6 +847,7 @@ namespace RepoModManager
                 aoLog?.Invoke("ADM", $"{copiados} arquivo(s) de mods extras/públicos levados do Beta para o Estável.");
 
             return copiados;
+#endif
         }
 
         private static int MesclarSubpastaExtrasAdmin(

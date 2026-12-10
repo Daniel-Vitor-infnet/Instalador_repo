@@ -439,6 +439,13 @@ namespace RepoModManager
             GameStorageService.RemoverPastaSeVazia(pastaLegada);
         }
 
+#if STORE_BUILD
+        public static ResultadoAlternanciaServidor DesabilitarModsPrivadosAdmin(string pastaJogo, Action<string, string> aoLog)
+            => new ResultadoAlternanciaServidor();
+
+        public static ResultadoAlternanciaServidor RestaurarModsPrivadosAdmin(string pastaJogo, Action<string, string> aoLog)
+            => new ResultadoAlternanciaServidor();
+#else
         // Modo Público (ADM): delega para PublicoAdminService (plugins + patchers + recursos)
         public static ResultadoAlternanciaServidor DesabilitarModsPrivadosAdmin(string pastaJogo, Action<string, string> aoLog)
             => PublicoAdminService.AplicarModoPublico(pastaJogo, aoLog);
@@ -446,6 +453,7 @@ namespace RepoModManager
         // Devolve TODOS os mods privados de REPO\_Mods_Privados (plugins/patchers/recursos e legado)
         public static ResultadoAlternanciaServidor RestaurarModsPrivadosAdmin(string pastaJogo, Action<string, string> aoLog)
             => PublicoAdminService.RestaurarModoCompleto(pastaJogo, aoLog);
+#endif
 
         public static bool EhItemPastaPatchers(string caminhoRelativo)
         {
@@ -544,6 +552,7 @@ namespace RepoModManager
 
             string destinoFinal = ResolverCaminhoAdminNoDisco(pastaJogo, caminhoRelativo, out bool estavaEmPrivado);
 
+#if !STORE_BUILD
             if (!estavaEmPrivado && !File.Exists(destinoFinal) && ObterStatusServidorAdmin(pastaJogo).EhPublico)
             {
                 string norm = caminhoRelativo.Replace('\\', '/');
@@ -562,6 +571,7 @@ namespace RepoModManager
                         destinoFinal = Path.Combine(CaminhoPastaModsPrivados(pastaJogo), "patchers", relDentroPatchers.Replace('/', Path.DirectorySeparatorChar));
                 }
             }
+#endif
 
             GameStorageService.EscreverBytesSeguro(destinoFinal, bytesRemotos);
             return true;

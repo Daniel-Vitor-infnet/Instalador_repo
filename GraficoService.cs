@@ -134,7 +134,10 @@ namespace RepoModManager
 
             ModoGrafico detectado = ObterModo(pastaJogo);
             if (detectado == ModoGrafico.Misto)
-                detectado = ModoGrafico.Original;
+            {
+                ModoGrafico doEstado = EstadoLocalService.Ler(pastaJogo).ObterModoGraficoEnum();
+                detectado = doEstado != ModoGrafico.Misto ? doEstado : ModoGrafico.Original;
+            }
 
             SalvarPreferenciaGlobal(detectado);
         }
@@ -227,6 +230,15 @@ namespace RepoModManager
             }
 
             return true;
+        }
+
+        public static bool PastaAtivaConfereComModo(string pastaJogo, ModoGrafico modo)
+        {
+            if (string.IsNullOrEmpty(pastaJogo)) return false;
+            string pastaAtiva = CaminhoPastaGraficoAtivo(pastaJogo);
+            if (modo == ModoGrafico.Original)
+                return !Directory.Exists(pastaAtiva) || Directory.GetFiles(pastaAtiva, "*.*", SearchOption.AllDirectories).Length == 0;
+            return PastaAtivaBateComModo(pastaJogo, modo, pastaAtiva);
         }
 
         // Detecta o modo real no disco (inclusive se mais de um perfil estiver ativo ao mesmo tempo -> Misto)
@@ -349,6 +361,7 @@ namespace RepoModManager
                 if (perfilAlvo != null)
                 {
                     var aplicados = new List<string>();
+                    Directory.CreateDirectory(pastaDestino);
                     foreach (string p in PerfisCompostos(pastaJogo, alvo))
                     {
                         string origem = CaminhoPerfilOrigem(pastaJogo, p);
@@ -359,7 +372,11 @@ namespace RepoModManager
                         }
                     }
 
-                    aoLog?.Invoke($"Ativado {perfilAlvo} ({string.Join(" + ", aplicados)}): BepInEx\\{PastaGrafico} -> BepInEx\\plugins\\{PastaGrafico}");
+                    string[] dllsCopiadas = Directory.Exists(pastaDestino)
+                        ? Directory.GetFiles(pastaDestino, "*.dll", SearchOption.AllDirectories).Select(Path.GetFileName).OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToArray()
+                        : new string[0];
+                    string resumoDlls = dllsCopiadas.Length > 0 ? $" | DLLs: {string.Join(", ", dllsCopiadas)}" : " | Nenhuma DLL encontrada!";
+                    aoLog?.Invoke($"Ativado {perfilAlvo} ({string.Join(" + ", aplicados)}): BepInEx\\{PastaGrafico} -> BepInEx\\plugins\\{PastaGrafico}{resumoDlls}");
                 }
                 else
                 {
@@ -372,13 +389,13 @@ namespace RepoModManager
 
                 resultado.ModoFinal = ObterModo(pastaJogo);
                 resultado.Sucesso = resultado.ModoFinal == alvo;
-                if (resultado.Sucesso && PackManifestService.PerfilUsaPresetPerforme(pastaJogo, alvo, out _))
+                if (PackManifestService.PerfilUsaPresetPerforme(pastaJogo, alvo, out _))
                 {
                     var perfRes = LogConfigManager.ApplyPerformancePreset(pastaJogo, alvo);
                     if (!string.IsNullOrWhiteSpace(perfRes.Summary))
                         aoLog?.Invoke(perfRes.Summary);
                     foreach (string w in perfRes.Warnings)
-                        aoLog?.Invoke("[NoobPerfomeConfig] " + w);
+                        aoLog?.Invoke("[NoobPerformeConfig] " + w);
                 }
                 if (!resultado.Sucesso)
                     resultado.Erro = "Estado final no disco não corresponde ao modo pedido.";

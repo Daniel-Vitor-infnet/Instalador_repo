@@ -460,6 +460,7 @@ namespace RepoModManager
 
             string destinoFinal = SyncConfigService.ResolverCaminhoAdminNoDisco(pastaJogo, norm, out bool estavaEmPrivado);
 
+#if !STORE_BUILD
             if (!estavaEmPrivado &&
                 !File.Exists(destinoFinal) &&
                 SyncConfigService.ObterStatusServidorAdmin(pastaJogo).EhPublico)
@@ -484,6 +485,7 @@ namespace RepoModManager
                             relDentroPatchers.Replace('/', Path.DirectorySeparatorChar));
                 }
             }
+#endif
 
             return destinoFinal;
         }

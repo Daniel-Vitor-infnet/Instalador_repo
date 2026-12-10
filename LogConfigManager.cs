@@ -228,18 +228,19 @@ namespace RepoModManager
                 };
             }
 
-            var res = ApplyLogsMode(configDir, rulesTxt, enableFullLogs: usarDesempenho);
+            var res = ApplyLogsMode(configDir, rulesTxt, enableFullLogs: usarDesempenho, createMissingFiles: true);
             if (res.Success)
             {
                 string rotulo = GraficoService.RotuloModo(modo);
+                string criadosTxt = res.FilesCreated > 0 ? $", {res.FilesCreated} criado(s)" : "";
                 res.Summary =
-                    $"NoobPerformeConfig ({rotulo}) aplicado | {res.KeysUpdated} chave(s) em {res.FilesModified} arquivo(s) " +
+                    $"NoobPerformeConfig ({rotulo}) aplicado | {res.KeysUpdated} chave(s) em {res.FilesModified} arquivo(s){criadosTxt} " +
                     $"({res.KeysAlreadyMatching} já estavam ok, {res.RulesSkipped} ignorada(s)).";
             }
             return res;
         }
 
-        public static LogConfigApplyResult ApplyLogsMode(string bepInExConfigDir, string rulesTxtPath, bool enableFullLogs)
+        public static LogConfigApplyResult ApplyLogsMode(string bepInExConfigDir, string rulesTxtPath, bool enableFullLogs, bool createMissingFiles = false)
         {
             var result = new LogConfigApplyResult();
 
@@ -275,7 +276,14 @@ namespace RepoModManager
             foreach (var group in GroupByFile(rules))
             {
                 string cfgPath = ResolverCaminhoCfgSeguro(bepInExConfigDir, group.Key);
-                if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
+                if (string.IsNullOrEmpty(cfgPath))
+                {
+                    result.RulesSkipped += group.Value.Count;
+                    continue;
+                }
+
+                bool arquivoNovo = !File.Exists(cfgPath);
+                if (arquivoNovo && !createMissingFiles)
                 {
                     result.RulesSkipped += group.Value.Count;
                     continue;
@@ -283,7 +291,9 @@ namespace RepoModManager
 
                 try
                 {
-                    var lines = new List<string>(File.ReadAllLines(cfgPath, Encoding.UTF8));
+                    var lines = arquivoNovo
+                        ? new List<string>()
+                        : new List<string>(File.ReadAllLines(cfgPath, Encoding.UTF8));
                     bool fileChanged = false;
 
                     foreach (var rule in group.Value)
@@ -319,8 +329,12 @@ namespace RepoModManager
 
                     if (fileChanged)
                     {
+                        string dirCfg = Path.GetDirectoryName(cfgPath);
+                        if (!string.IsNullOrEmpty(dirCfg))
+                            Directory.CreateDirectory(dirCfg);
                         File.WriteAllLines(cfgPath, lines, Utf8NoBom);
-                        result.FilesModified++;
+                        if (arquivoNovo) result.FilesCreated++;
+                        else result.FilesModified++;
                     }
                 }
                 catch (Exception ex)

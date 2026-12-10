@@ -32,6 +32,7 @@ namespace RepoModManager
         public string ValorOrigemNovo { get; set; } = "";
         public ModoTravaConfig Regra { get; set; } = ModoTravaConfig.Neutro;
         public bool Aplicar { get; set; }
+        public bool Irrelevante { get; set; }
     }
 
     internal sealed class ItemDiffMigracao
@@ -44,11 +45,101 @@ namespace RepoModManager
         public byte[] BytesOrigem { get; set; }
         public List<DiffChaveMigracao> Chaves { get; set; } = new List<DiffChaveMigracao>();
         public bool AplicarArquivoInteiro { get; set; }
+        public bool ArquivoIrrelevante { get; set; }
 
         public bool TemAlteracaoMarcada =>
-            (EhCfg && !EhNovoNoDestino && Chaves.Count > 0)
-                ? Chaves.Any(c => c.Aplicar)
-                : AplicarArquivoInteiro;
+            ArquivoIrrelevante
+                ? false
+                : ((EhCfg && !EhNovoNoDestino && Chaves.Count > 0)
+                    ? Chaves.Any(c => c.Aplicar && !c.Irrelevante)
+                    : AplicarArquivoInteiro);
+
+        public bool TudoIrrelevante =>
+            ArquivoIrrelevante ||
+            (EhCfg && !EhNovoNoDestino && Chaves.Count > 0 && Chaves.All(c => c.Irrelevante));
+    }
+
+    internal sealed class MigracaoIrrelevantesStore
+    {
+        private readonly HashSet<string> _arquivos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _chaves = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        private static string NormArq(string nomeCurto) => (nomeCurto ?? "").Trim().Replace('\\', '/').TrimStart('/');
+        private static string ChaveId(string nomeCurto, string secao, string chave)
+            => NormArq(nomeCurto) + "|" + (secao ?? "").Trim() + "|" + (chave ?? "").Trim();
+
+        public static MigracaoIrrelevantesStore Carregar()
+        {
+            var store = new MigracaoIrrelevantesStore();
+            try
+            {
+                if (!File.Exists(AppConfig.CaminhoMigracaoIrrelevantes))
+                    return store;
+
+                foreach (string raw in File.ReadAllLines(AppConfig.CaminhoMigracaoIrrelevantes, Encoding.UTF8))
+                {
+                    string l = raw.Trim();
+                    if (l.Length == 0 || l.StartsWith("#") || l.StartsWith(";")) continue;
+                    string[] p = l.Split('|');
+                    if (p.Length == 2 && p[1].Trim() == "*")
+                    {
+                        string a = NormArq(p[0]);
+                        if (a.Length > 0) store._arquivos.Add(a);
+                    }
+                    else if (p.Length >= 3)
+                    {
+                        string a = NormArq(p[0]);
+                        string s = p[1].Trim();
+                        string k = string.Join("|", p.Skip(2)).Trim();
+                        if (a.Length > 0 && k.Length > 0) store._chaves.Add(a + "|" + s + "|" + k);
+                    }
+                }
+            }
+            catch { }
+            return store;
+        }
+
+        public void Salvar()
+        {
+            try
+            {
+                Directory.CreateDirectory(AppConfig.PastaDadosAppLocal);
+                var linhas = new List<string>
+                {
+                    "# Itens irrelevantes na migracao Estavel <-> Beta (exclusivo ADM local)",
+                    "# Formatos: Arquivo.cfg|*   OU   Arquivo.cfg|Secao|Chave"
+                };
+                foreach (string a in _arquivos.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                    linhas.Add(a + "|*");
+                foreach (string c in _chaves.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+                    linhas.Add(c);
+
+                File.WriteAllLines(AppConfig.CaminhoMigracaoIrrelevantes, linhas, AppConfig.Utf8SemBom);
+            }
+            catch { }
+        }
+
+        public bool ArquivoEhIrrelevante(string nomeCurto) => _arquivos.Contains(NormArq(nomeCurto));
+
+        public bool ChaveEhIrrelevante(string nomeCurto, string secao, string chave)
+            => ArquivoEhIrrelevante(nomeCurto) || _chaves.Contains(ChaveId(nomeCurto, secao, chave));
+
+        public void DefinirArquivoIrrelevante(string nomeCurto, bool valor)
+        {
+            string a = NormArq(nomeCurto);
+            if (a.Length == 0) return;
+            if (valor) _arquivos.Add(a);
+            else _arquivos.Remove(a);
+            Salvar();
+        }
+
+        public void DefinirChaveIrrelevante(string nomeCurto, string secao, string chave, bool valor)
+        {
+            string id = ChaveId(nomeCurto, secao, chave);
+            if (valor) _chaves.Add(id);
+            else _chaves.Remove(id);
+            Salvar();
+        }
     }
 
     internal static class ChannelMigrationService
@@ -180,7 +271,7 @@ namespace RepoModManager
             int alterados = 0;
             foreach (var it in itens)
             {
-                if (!it.TemAlteracaoMarcada) continue;
+                if (it.ArquivoIrrelevante || !it.TemAlteracaoMarcada) continue;
                 string dest = SyncConfigService.CombinarCaminhoRelativo(pastaDestino, it.CaminhoRelativoRepo);
 
                 if (it.EhCfg && !it.EhNovoNoDestino && it.Chaves.Count > 0 && File.Exists(dest))
@@ -261,7 +352,7 @@ namespace RepoModManager
         {
             var porId = new Dictionary<string, DiffChaveMigracao>(StringComparer.OrdinalIgnoreCase);
             foreach (var c in chaves)
-                if (c.Aplicar) porId[c.Secao + "\u001F" + c.Chave] = c;
+                if (c.Aplicar && !c.Irrelevante) porId[c.Secao + "\u001F" + c.Chave] = c;
 
             var linhas = new List<string>(textoDestino.TrimStart('\uFEFF').Replace("\r\n", "\n").Replace("\r", "\n").Split('\n'));
             var aplicadas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -476,17 +567,21 @@ namespace RepoModManager
     internal sealed class FormRevisaoMigracaoConfigs : Form
     {
         private readonly List<ItemDiffMigracao> _itens;
+        private readonly MigracaoIrrelevantesStore _irrelevantes;
         private readonly string _rotuloOrigem;
         private readonly string _rotuloDestino;
         private readonly string _etapaTitulo;
         private readonly string _textoAcaoFinal;
 
-        private CheckBox chkForcarTravados;
+        private List<ItemDiffMigracao> _itensVisiveis = new List<ItemDiffMigracao>();
+        private List<DiffChaveMigracao> _chavesVisiveis = new List<DiffChaveMigracao>();
+
+        private CheckBox chkForcarTravados, chkOcultarIrrelevantes;
         private DataGridView gridArquivos;
         private DataGridView gridChaves;
         private RichTextBox rtbInfo;
         private Label lblArqSel, lblResumo;
-        private ModernButton btnMarcarTodos, btnDesmarcarTodos, btnAplicar;
+        private ModernButton btnMarcarTodos, btnDesmarcarTodos, btnArqIrrelevante, btnAplicar;
         private bool _preenchendo;
 
         public bool Confirmado { get; private set; }
@@ -502,9 +597,28 @@ namespace RepoModManager
             _rotuloOrigem = rotuloOrigem;
             _rotuloDestino = rotuloDestino;
             _itens = itens ?? new List<ItemDiffMigracao>();
+            _irrelevantes = MigracaoIrrelevantesStore.Carregar();
             _textoAcaoFinal = string.IsNullOrWhiteSpace(textoAcaoFinal) ? "Aplicar e Avançar" : textoAcaoFinal;
+            SincronizarIrrelevantesNosItens();
             MontarUi();
             PreencherArquivos();
+        }
+
+        private void SincronizarIrrelevantesNosItens()
+        {
+            foreach (var it in _itens)
+            {
+                it.ArquivoIrrelevante = _irrelevantes.ArquivoEhIrrelevante(it.NomeCurto);
+                if (it.ArquivoIrrelevante)
+                    it.AplicarArquivoInteiro = false;
+
+                foreach (var c in it.Chaves)
+                {
+                    c.Irrelevante = _irrelevantes.ChaveEhIrrelevante(it.NomeCurto, c.Secao, c.Chave);
+                    if (c.Irrelevante)
+                        c.Aplicar = false;
+                }
+            }
         }
 
         private void MontarUi()
@@ -545,13 +659,24 @@ namespace RepoModManager
             chkForcarTravados = new CheckBox
             {
                 Text = "Permitir forçar Imutável / Admin",
-                Location = new Point(846, 22),
+                Location = new Point(814, 12),
                 AutoSize = true,
                 ForeColor = Color.FromArgb(251, 191, 36),
                 Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
                 BackColor = Color.Transparent
             };
-            topo.Controls.Add(chkForcarTravados);
+            chkOcultarIrrelevantes = new CheckBox
+            {
+                Text = "Ocultar irrelevantes (0)",
+                Location = new Point(814, 38),
+                AutoSize = true,
+                Checked = true,
+                ForeColor = Color.FromArgb(147, 197, 253),
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                BackColor = Color.Transparent
+            };
+            chkOcultarIrrelevantes.CheckedChanged += (s, e) => { if (!_preenchendo) PreencherArquivos(); };
+            topo.Controls.AddRange(new Control[] { chkForcarTravados, chkOcultarIrrelevantes });
 
             btnMarcarTodos = CriarBtn($"✓ Trazer tudo de {_rotuloOrigem}", new Point(16, 78), new Size(236, 28), Color.FromArgb(15, 42, 28), Color.FromArgb(34, 197, 94));
             btnMarcarTodos.Click += (s, e) => DefinirTodos(true);
@@ -583,18 +708,21 @@ namespace RepoModManager
                 AutoEllipsis = true
             };
 
-            var btnArqSim = CriarBtn("✓ Marcar arquivo", new Point(12, 36), new Size(160, 26), Color.FromArgb(15, 42, 28), Color.FromArgb(34, 197, 94));
+            var btnArqSim = CriarBtn("✓ Marcar arquivo", new Point(12, 36), new Size(156, 26), Color.FromArgb(15, 42, 28), Color.FromArgb(34, 197, 94));
             btnArqSim.Click += (s, e) => DefinirAtual(true);
-            var btnArqNao = CriarBtn("✕ Desmarcar arquivo", new Point(180, 36), new Size(168, 26), Color.FromArgb(36, 28, 16), Color.FromArgb(245, 158, 11));
+            var btnArqNao = CriarBtn("✕ Desmarcar arquivo", new Point(176, 36), new Size(164, 26), Color.FromArgb(36, 28, 16), Color.FromArgb(245, 158, 11));
             btnArqNao.Click += (s, e) => DefinirAtual(false);
+            btnArqIrrelevante = CriarBtn("⊘ Ocultar arquivo (Irrelevante)", new Point(348, 36), new Size(228, 26), Color.FromArgb(26, 30, 42), Color.FromArgb(148, 163, 184));
+            btnArqIrrelevante.Click += (s, e) => AlternarArquivoIrrelevanteAtual();
 
             gridChaves = CriarGrid(new Point(12, 70), new Size(712, 314), readOnly: false);
             gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Mudar", FillWeight = 8 });
-            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Regra", FillWeight = 13, ReadOnly = true });
-            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Chave", FillWeight = 22, ReadOnly = true });
-            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = $"ATUAL ({_rotuloDestino})", FillWeight = 18, ReadOnly = true });
-            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = $"ORIGEM ({_rotuloOrigem})", FillWeight = 18, ReadOnly = true });
-            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "RESULTADO FINAL", FillWeight = 21, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Irrel.", FillWeight = 8 });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Regra", FillWeight = 12, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Chave", FillWeight = 21, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = $"ATUAL ({_rotuloDestino})", FillWeight = 16, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = $"ORIGEM ({_rotuloOrigem})", FillWeight = 16, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "RESULTADO FINAL", FillWeight = 19, ReadOnly = true });
 
             gridChaves.CurrentCellDirtyStateChanged += (s, e) =>
             {
@@ -602,8 +730,9 @@ namespace RepoModManager
             };
             gridChaves.CellValueChanged += (s, e) =>
             {
-                if (_preenchendo || e.RowIndex < 0 || e.ColumnIndex != 0) return;
-                AoMudarCheckboxChave(e.RowIndex);
+                if (_preenchendo || e.RowIndex < 0) return;
+                if (e.ColumnIndex == 0) AoMudarCheckboxChave(e.RowIndex);
+                else if (e.ColumnIndex == 1) AoMudarIrrelevanteChave(e.RowIndex);
             };
             gridChaves.SelectionChanged += (s, e) =>
             {
@@ -621,7 +750,7 @@ namespace RepoModManager
                 Font = new Font("Consolas", 8.5F)
             };
 
-            cardDir.Controls.AddRange(new Control[] { lblArqSel, btnArqSim, btnArqNao, gridChaves, rtbInfo });
+            cardDir.Controls.AddRange(new Control[] { lblArqSel, btnArqSim, btnArqNao, btnArqIrrelevante, gridChaves, rtbInfo });
 
             lblResumo = new Label
             {
@@ -640,18 +769,34 @@ namespace RepoModManager
             Controls.AddRange(new Control[] { topo, btnMarcarTodos, btnDesmarcarTodos, gridArquivos, cardDir, lblResumo, btnPular, btnAplicar });
         }
 
-        private void PreencherArquivos()
+        private void PreencherArquivos(string preservarNomeCurto = null)
         {
+            string nomeAntes = preservarNomeCurto ?? Atual(out _)?.NomeCurto;
+            bool ocultar = chkOcultarIrrelevantes != null && chkOcultarIrrelevantes.Checked;
+
             _preenchendo = true;
             try
             {
                 gridArquivos.Rows.Clear();
-                for (int i = 0; i < _itens.Count; i++)
+                _itensVisiveis = ocultar
+                    ? _itens.Where(i => !i.TudoIrrelevante).ToList()
+                    : new List<ItemDiffMigracao>(_itens);
+
+                int idxSel = 0;
+                for (int i = 0; i < _itensVisiveis.Count; i++)
                 {
-                    gridArquivos.Rows.Add(_itens[i].NomeCurto, ResumoItem(_itens[i]));
+                    var it = _itensVisiveis[i];
+                    string nomeExib = it.TudoIrrelevante ? ("⊘ " + it.NomeCurto) : it.NomeCurto;
+                    gridArquivos.Rows.Add(nomeExib, ResumoItem(it));
                     ColorirLinhaArquivo(i);
+                    if (!string.IsNullOrEmpty(nomeAntes) && string.Equals(it.NomeCurto, nomeAntes, StringComparison.OrdinalIgnoreCase))
+                        idxSel = i;
                 }
-                if (gridArquivos.Rows.Count > 0) gridArquivos.Rows[0].Selected = true;
+                if (gridArquivos.Rows.Count > 0)
+                {
+                    gridArquivos.Rows[idxSel].Selected = true;
+                    gridArquivos.CurrentCell = gridArquivos.Rows[idxSel].Cells[0];
+                }
             }
             finally { _preenchendo = false; }
 
@@ -662,16 +807,33 @@ namespace RepoModManager
         private ItemDiffMigracao Atual(out int idx)
         {
             idx = gridArquivos.CurrentRow != null ? gridArquivos.CurrentRow.Index : -1;
-            return (idx >= 0 && idx < _itens.Count) ? _itens[idx] : null;
+            return (idx >= 0 && idx < _itensVisiveis.Count) ? _itensVisiveis[idx] : null;
         }
 
         private void ExibirSelecionado()
         {
             var it = Atual(out _);
-            if (it == null) return;
+            _chavesVisiveis.Clear();
+
+            if (it == null)
+            {
+                lblArqSel.Text = "Todos os itens desta etapa estão ocultos como irrelevantes (desmarque 'Ocultar irrelevantes' acima para ver).";
+                btnArqIrrelevante.Enabled = false;
+                gridChaves.Rows.Clear();
+                rtbInfo.Clear();
+                return;
+            }
+
+            btnArqIrrelevante.Enabled = true;
+            btnArqIrrelevante.Text = it.ArquivoIrrelevante ? "↺ Reexibir arquivo (Irrelevante)" : "⊘ Ocultar arquivo (Irrelevante)";
+            btnArqIrrelevante.BorderColor = it.ArquivoIrrelevante ? Color.FromArgb(56, 189, 248) : Color.FromArgb(148, 163, 184);
+            btnArqIrrelevante.Invalidate();
 
             lblArqSel.Text = $"{it.NomeCurto}   |   DE {_rotuloOrigem}  →  PARA {_rotuloDestino}" +
-                             (it.RegraArquivo != ModoTravaConfig.Neutro ? $"   [{TextoRegra(it.RegraArquivo)}]" : "");
+                             (it.RegraArquivo != ModoTravaConfig.Neutro ? $"   [{TextoRegra(it.RegraArquivo)}]" : "") +
+                             (it.ArquivoIrrelevante ? "   [IRRELEVANTE]" : "");
+
+            bool ocultar = chkOcultarIrrelevantes != null && chkOcultarIrrelevantes.Checked;
 
             _preenchendo = true;
             try
@@ -679,23 +841,67 @@ namespace RepoModManager
                 gridChaves.Rows.Clear();
                 if (it.EhCfg && !it.EhNovoNoDestino && it.Chaves.Count > 0)
                 {
-                    for (int i = 0; i < it.Chaves.Count; i++)
+                    foreach (var c in it.Chaves)
                     {
-                        var c = it.Chaves[i];
+                        if (ocultar && c.Irrelevante) continue;
+                        _chavesVisiveis.Add(c);
                         string k = string.IsNullOrEmpty(c.Secao) ? c.Chave : $"[{c.Secao}] {c.Chave}";
-                        int r = gridChaves.Rows.Add(c.Aplicar, TextoRegra(c.Regra), k, c.ValorDestinoAtual, c.ValorOrigemNovo, TextoFinal(c));
+                        int r = gridChaves.Rows.Add(c.Aplicar, c.Irrelevante, TextoRegra(c.Regra), k, c.ValorDestinoAtual, c.ValorOrigemNovo, TextoFinal(c));
                         ColorirLinhaChave(r, c);
                     }
                 }
                 else
                 {
-                    string fin = it.AplicarArquivoInteiro ? $"✓ Vem de {_rotuloOrigem}" : $"Mantém {_rotuloDestino}";
-                    gridChaves.Rows.Add(it.AplicarArquivoInteiro, TextoRegra(it.RegraArquivo), "(Arquivo inteiro)", it.EhNovoNoDestino ? "(não existe)" : "Existente", "Novo/Alterado", fin);
+                    string fin = it.ArquivoIrrelevante
+                        ? "⊘ Irrelevante (Ignorado)"
+                        : (it.AplicarArquivoInteiro ? $"✓ Vem de {_rotuloOrigem}" : $"Mantém {_rotuloDestino}");
+                    int r = gridChaves.Rows.Add(it.AplicarArquivoInteiro, it.ArquivoIrrelevante, TextoRegra(it.RegraArquivo), "(Arquivo inteiro)", it.EhNovoNoDestino ? "(não existe)" : "Existente", "Novo/Alterado", fin);
+                    if (it.ArquivoIrrelevante)
+                        gridChaves.Rows[r].DefaultCellStyle.ForeColor = Color.FromArgb(110, 120, 136);
                 }
             }
             finally { _preenchendo = false; }
 
             if (gridChaves.Rows.Count > 0) MostrarInfoChave(0);
+            else rtbInfo.Clear();
+        }
+
+        private void AlternarArquivoIrrelevanteAtual()
+        {
+            var it = Atual(out _);
+            if (it == null) return;
+
+            bool novoEstado = !it.ArquivoIrrelevante;
+            _irrelevantes.DefinirArquivoIrrelevante(it.NomeCurto, novoEstado);
+            SincronizarIrrelevantesNosItens();
+            PreencherArquivos(novoEstado && chkOcultarIrrelevantes.Checked ? null : it.NomeCurto);
+        }
+
+        private void AoMudarIrrelevanteChave(int r)
+        {
+            var it = Atual(out _);
+            if (it == null) return;
+
+            bool marcarIrrel = Convert.ToBoolean(gridChaves.Rows[r].Cells[1].Value ?? false);
+
+            if (it.EhCfg && !it.EhNovoNoDestino && it.Chaves.Count > 0)
+            {
+                if (r < 0 || r >= _chavesVisiveis.Count) return;
+                var c = _chavesVisiveis[r];
+
+                if (!marcarIrrel && it.ArquivoIrrelevante)
+                    _irrelevantes.DefinirArquivoIrrelevante(it.NomeCurto, false);
+
+                _irrelevantes.DefinirChaveIrrelevante(it.NomeCurto, c.Secao, c.Chave, marcarIrrel);
+                SincronizarIrrelevantesNosItens();
+                PreencherArquivos(it.NomeCurto);
+            }
+            else
+            {
+                _irrelevantes.DefinirArquivoIrrelevante(it.NomeCurto, marcarIrrel);
+                SincronizarIrrelevantesNosItens();
+                PreencherArquivos(marcarIrrel && chkOcultarIrrelevantes.Checked ? null : it.NomeCurto);
+            }
         }
 
         private void AoMudarCheckboxChave(int r)
@@ -707,7 +913,16 @@ namespace RepoModManager
 
             if (it.EhCfg && !it.EhNovoNoDestino && it.Chaves.Count > 0)
             {
-                var c = it.Chaves[r];
+                if (r < 0 || r >= _chavesVisiveis.Count) return;
+                var c = _chavesVisiveis[r];
+                if (quer && c.Irrelevante)
+                {
+                    _preenchendo = true;
+                    try { gridChaves.Rows[r].Cells[0].Value = false; }
+                    finally { _preenchendo = false; }
+                    lblResumo.Text = "Chave marcada como Irrelevante — desmarque 'Irrel.' primeiro se quiser migrar.";
+                    return;
+                }
                 if (quer && c.Regra != ModoTravaConfig.Neutro && !chkForcarTravados.Checked)
                 {
                     _preenchendo = true;
@@ -718,12 +933,20 @@ namespace RepoModManager
                 }
 
                 c.Aplicar = quer;
-                gridChaves.Rows[r].Cells[5].Value = TextoFinal(c);
+                gridChaves.Rows[r].Cells[6].Value = TextoFinal(c);
                 ColorirLinhaChave(r, c);
                 MostrarInfoChave(r);
             }
             else
             {
+                if (quer && it.ArquivoIrrelevante)
+                {
+                    _preenchendo = true;
+                    try { gridChaves.Rows[r].Cells[0].Value = false; }
+                    finally { _preenchendo = false; }
+                    lblResumo.Text = "Arquivo marcado como Irrelevante — clique em 'Reexibir arquivo' primeiro se quiser migrar.";
+                    return;
+                }
                 if (quer && it.RegraArquivo != ModoTravaConfig.Neutro && !chkForcarTravados.Checked)
                 {
                     _preenchendo = true;
@@ -733,7 +956,7 @@ namespace RepoModManager
                     return;
                 }
                 it.AplicarArquivoInteiro = quer;
-                gridChaves.Rows[r].Cells[5].Value = quer ? $"✓ Vem de {_rotuloOrigem}" : $"Mantém {_rotuloDestino}";
+                gridChaves.Rows[r].Cells[6].Value = quer ? $"✓ Vem de {_rotuloOrigem}" : $"Mantém {_rotuloDestino}";
             }
 
             gridArquivos.Rows[arqIdx].Cells[1].Value = ResumoItem(it);
@@ -754,10 +977,10 @@ namespace RepoModManager
 
         private void DefinirTodos(bool marcar)
         {
-            for (int i = 0; i < _itens.Count; i++)
+            for (int i = 0; i < _itensVisiveis.Count; i++)
             {
-                AplicarMarcacaoNoItem(_itens[i], marcar, chkForcarTravados.Checked);
-                gridArquivos.Rows[i].Cells[1].Value = ResumoItem(_itens[i]);
+                AplicarMarcacaoNoItem(_itensVisiveis[i], marcar, chkForcarTravados.Checked);
+                gridArquivos.Rows[i].Cells[1].Value = ResumoItem(_itensVisiveis[i]);
                 ColorirLinhaArquivo(i);
             }
             ExibirSelecionado();
@@ -766,10 +989,17 @@ namespace RepoModManager
 
         private static void AplicarMarcacaoNoItem(ItemDiffMigracao it, bool marcar, bool forcar)
         {
+            if (it.ArquivoIrrelevante)
+            {
+                it.AplicarArquivoInteiro = false;
+                foreach (var c in it.Chaves) c.Aplicar = false;
+                return;
+            }
+
             if (it.EhCfg && !it.EhNovoNoDestino && it.Chaves.Count > 0)
             {
                 foreach (var c in it.Chaves)
-                    c.Aplicar = marcar && (forcar || c.Regra == ModoTravaConfig.Neutro);
+                    c.Aplicar = marcar && !c.Irrelevante && (forcar || c.Regra == ModoTravaConfig.Neutro);
             }
             else
             {
@@ -780,24 +1010,36 @@ namespace RepoModManager
         private void MostrarInfoChave(int r)
         {
             var it = Atual(out _);
-            if (it == null || !it.EhCfg || it.EhNovoNoDestino || r < 0 || r >= it.Chaves.Count)
+            if (it == null || !it.EhCfg || it.EhNovoNoDestino || r < 0 || r >= _chavesVisiveis.Count)
             {
                 rtbInfo.Text = it != null ? $"Arquivo: {it.CaminhoRelativoRepo}" : "";
                 return;
             }
-            var c = it.Chaves[r];
+            var c = _chavesVisiveis[r];
             rtbInfo.Clear();
-            Esc(rtbInfo, $"[{c.Secao}] {c.Chave}   |   Regra: {TextoRegra(c.Regra)}", Color.FromArgb(56, 189, 248));
+            Esc(rtbInfo, $"[{c.Secao}] {c.Chave}   |   Regra: {TextoRegra(c.Regra)}" + (c.Irrelevante ? "   |   ⊘ IRRELEVANTE" : ""), Color.FromArgb(56, 189, 248));
             if (!string.IsNullOrWhiteSpace(c.Descricao))
                 Esc(rtbInfo, "Descrição: " + c.Descricao.Replace("\r\n", " ").Replace("\n", " "), Color.FromArgb(203, 213, 225));
             Esc(rtbInfo, $"ATUAL ({_rotuloDestino}): {c.ValorDestinoAtual}   →   ORIGEM ({_rotuloOrigem}): {c.ValorOrigemNovo}", Color.FromArgb(226, 232, 240));
-            Esc(rtbInfo, "RESULTADO FINAL: " + TextoFinal(c), c.Aplicar ? Color.FromArgb(74, 222, 128) : Color.FromArgb(251, 191, 36));
+            Esc(rtbInfo, "RESULTADO FINAL: " + TextoFinal(c), c.Irrelevante ? Color.FromArgb(148, 163, 184) : (c.Aplicar ? Color.FromArgb(74, 222, 128) : Color.FromArgb(251, 191, 36)));
         }
 
         private void AtualizarResumo()
         {
             int marcados = _itens.Count(i => i.TemAlteracaoMarcada);
-            lblResumo.Text = $"DE {_rotuloOrigem} → PARA {_rotuloDestino}  •  {marcados} de {_itens.Count} arquivo(s) serão alterados";
+            int qtdIrrel = 0;
+            foreach (var it in _itens)
+            {
+                if (it.ArquivoIrrelevante) qtdIrrel++;
+                else qtdIrrel += it.Chaves.Count(c => c.Irrelevante);
+            }
+            if (chkOcultarIrrelevantes != null)
+                chkOcultarIrrelevantes.Text = $"Ocultar irrelevantes ({qtdIrrel})";
+
+            string extraOcultos = (chkOcultarIrrelevantes != null && chkOcultarIrrelevantes.Checked && qtdIrrel > 0)
+                ? $"  •  {qtdIrrel} irrelevante(s) oculto(s)"
+                : "";
+            lblResumo.Text = $"DE {_rotuloOrigem} → PARA {_rotuloDestino}  •  {marcados} de {_itensVisiveis.Count} arquivo(s) serão alterados{extraOcultos}";
             btnAplicar.Text = marcados > 0
                 ? $"✓ {_textoAcaoFinal} ({marcados})"
                 : $"✓ Manter e {_textoAcaoFinal}";
@@ -806,25 +1048,45 @@ namespace RepoModManager
 
         private void ColorirLinhaArquivo(int idx)
         {
-            var cell = gridArquivos.Rows[idx].Cells[1];
-            cell.Style.ForeColor = _itens[idx].TemAlteracaoMarcada ? Color.FromArgb(74, 222, 128) : Color.FromArgb(148, 163, 184);
-            cell.Style.SelectionForeColor = cell.Style.ForeColor;
+            var it = _itensVisiveis[idx];
+            var cell0 = gridArquivos.Rows[idx].Cells[0];
+            var cell1 = gridArquivos.Rows[idx].Cells[1];
+            if (it.TudoIrrelevante)
+            {
+                cell0.Style.ForeColor = Color.FromArgb(110, 120, 136);
+                cell1.Style.ForeColor = Color.FromArgb(110, 120, 136);
+            }
+            else
+            {
+                cell0.Style.ForeColor = Color.FromArgb(236, 240, 246);
+                cell1.Style.ForeColor = it.TemAlteracaoMarcada ? Color.FromArgb(74, 222, 128) : Color.FromArgb(148, 163, 184);
+            }
+            cell1.Style.SelectionForeColor = cell1.Style.ForeColor;
         }
 
         private void ColorirLinhaChave(int r, DiffChaveMigracao c)
         {
-            gridChaves.Rows[r].Cells[1].Style.ForeColor = c.Regra == ModoTravaConfig.Imutavel
+            if (c.Irrelevante)
+            {
+                Color muted = Color.FromArgb(108, 118, 134);
+                for (int col = 2; col <= 6; col++)
+                    gridChaves.Rows[r].Cells[col].Style.ForeColor = muted;
+                return;
+            }
+            gridChaves.Rows[r].Cells[2].Style.ForeColor = c.Regra == ModoTravaConfig.Imutavel
                 ? Color.FromArgb(251, 113, 133)
                 : (c.Regra == ModoTravaConfig.Admin ? Color.FromArgb(56, 189, 248) : Color.FromArgb(148, 163, 184));
-            gridChaves.Rows[r].Cells[5].Style.ForeColor = c.Aplicar ? Color.FromArgb(74, 222, 128) : Color.FromArgb(190, 200, 214);
+            gridChaves.Rows[r].Cells[6].Style.ForeColor = c.Aplicar ? Color.FromArgb(74, 222, 128) : Color.FromArgb(190, 200, 214);
         }
 
         private static string ResumoItem(ItemDiffMigracao it)
         {
+            if (it.TudoIrrelevante) return "⊘ Irrelev.";
             if (it.EhCfg && !it.EhNovoNoDestino && it.Chaves.Count > 0)
             {
-                int m = it.Chaves.Count(c => c.Aplicar);
-                return m == 0 ? "Mantém" : $"✓ {m}/{it.Chaves.Count} ch.";
+                int vis = it.Chaves.Count(c => !c.Irrelevante);
+                int m = it.Chaves.Count(c => c.Aplicar && !c.Irrelevante);
+                return m == 0 ? "Mantém" : $"✓ {m}/{vis} ch.";
             }
             return it.AplicarArquivoInteiro ? "✓ Aplicar" : "Mantém";
         }
@@ -833,7 +1095,7 @@ namespace RepoModManager
             => m == ModoTravaConfig.Imutavel ? "🔒 Imutável" : (m == ModoTravaConfig.Admin ? "👑 Admin" : "Neutro");
 
         private static string TextoFinal(DiffChaveMigracao c)
-            => c.Aplicar ? $"✓ {c.ValorOrigemNovo} (Muda)" : $"{c.ValorDestinoAtual} (Mantém)";
+            => c.Irrelevante ? "⊘ Irrelevante (Ignorado)" : (c.Aplicar ? $"✓ {c.ValorOrigemNovo} (Muda)" : $"{c.ValorDestinoAtual} (Mantém)");
 
         private static void Esc(RichTextBox rtb, string txt, Color cor)
         {
