@@ -1,4 +1,224 @@
-﻿                _timerVerificacaoPeriodica.Start();
+﻿        private bool _inicializado;
+        private DateTime _abrindoJogoAteUtc = DateTime.MinValue;
+        private int _divergenciasDiscoAtuais = -1;
+
+        private sealed class CacheDiscoSnapshot
+        {
+            public bool Valido;
+            public bool PluginsOk;
+            public ModoGrafico ModoGrafico = ModoGrafico.Original;
+            public bool DispBatata;
+            public bool DispDesempenho;
+            public bool DispQualidade;
+            public StatusServidorAdmin StatusSv = new StatusServidorAdmin();
+            public bool ExisteLogsConfig;
+            public LogConfigState EstadoLogs = new LogConfigState();
+        }
+
+        private volatile CacheDiscoSnapshot _cacheDisco = new CacheDiscoSnapshot();
+        private EstadoSnapshot _ultimoSnapshotCache;
+        private int _progressoValor;
+        private ProgressBarStyle _progressoEstilo = ProgressBarStyle.Continuous;
+        private bool _enviandoLog;
+        private string _statusEnvioLog = "";
+        private string _tituloOperacao = "";
+        private string _detalheOperacao = "";
+        private bool _aguardandoConfirmacao;
+        private bool _conclusaoSucesso = true;
+        private string _conclusaoTitulo = "";
+        private string _conclusaoResumo = "";
+        private bool _mostrarConclusaoAoFinalizar;
+#if !STORE_BUILD
+        private bool _encerrandoParaUpdate;
+#endif
+
+        public bool EstaOcupado => _ocupado || _enviandoLog;
+        public bool AguardandoConfirmacao => _aguardandoConfirmacao;
+#if STORE_BUILD
+        public bool EncerrandoParaUpdate => false;
+#else
+        public bool EncerrandoParaUpdate => _encerrandoParaUpdate;
+#endif
+
+        private void RegistrarConclusao(string titulo, string resumo, bool sucesso = true)
+        {
+            _conclusaoTitulo = titulo;
+            _conclusaoResumo = resumo;
+            _conclusaoSucesso = sucesso;
+            _mostrarConclusaoAoFinalizar = true;
+        }
+
+        public void ConfirmarConclusaoOperacao()
+        {
+            if (!_aguardandoConfirmacao) return;
+            _aguardandoConfirmacao = false;
+            _conclusaoTitulo = "";
+            _conclusaoResumo = "";
+            NotificarEstado();
+        }
+
+        public event Action<EstadoSnapshot> EstadoAtualizado;
+        public event Action<EntradaLog> LogRecebido;
+        public event Action<int, ProgressBarStyle> ProgressoAlterado;
+        public event Action<string, string> StatusOperacaoAlterado;
+
+        public bool ModoAdmin => _acessoAtual == TipoAcesso.Admin;
+        public bool ModoBetaOuAdmin => _acessoAtual == TipoAcesso.Admin || _acessoAtual == TipoAcesso.Beta;
+
+        public ModManagerController(string[] args)
+        {
+#if !STORE_BUILD
+            _argsInicio = args ?? new string[0];
+#endif
+
+            _timerVerificacaoPeriodica = new Timer { Interval = IntervaloVerificacaoMs };
+            _timerVerificacaoPeriodica.Tick += async (s, e) => await VerificacaoPeriodicaAsync();
+
+            _timerMonitorJogo = new Timer { Interval = IntervaloMonitorJogoMs };
+            _timerMonitorJogo.Tick += (s, e) => AtualizarEstadoJogoAberto();
+        }
+
+        public void Dispose()
+        {
+            if (_timerVerificacaoPeriodica != null)
+            {
+                _timerVerificacaoPeriodica.Stop();
+                _timerVerificacaoPeriodica.Dispose();
+                _timerVerificacaoPeriodica = null;
+            }
+            if (_timerMonitorJogo != null)
+            {
+                _timerMonitorJogo.Stop();
+                _timerMonitorJogo.Dispose();
+                _timerMonitorJogo = null;
+            }
+        }
+
+        public Action<string, string, bool> SolicitarAvisoInterno;
+        public Func<string, string, string, string, bool, Task<bool>> SolicitarConfirmacaoInternaAsync;
+        public Func<string, string, Task<string>> SolicitarSenhaInternaAsync;
+
+        public void ExibirAvisoNaTela(string titulo, string mensagem, bool sucesso)
+        {
+            _conclusaoTitulo = titulo;
+            _conclusaoResumo = mensagem;
+            _conclusaoSucesso = sucesso;
+            _aguardandoConfirmacao = true;
+            NotificarEstado();
+        }
+
+        private void AvisoInterno(string titulo, string mensagem, bool sucesso = false)
+        {
+            if (SolicitarAvisoInterno != null) SolicitarAvisoInterno(titulo, mensagem, sucesso);
+            else ExibirAvisoNaTela(titulo, mensagem, sucesso);
+        }
+
+        private Task<bool> ConfirmarInternoAsync(string titulo, string mensagem, string txtSim = "Sim", string txtNao = "NÃ£o", bool alerta = false)
+        {
+            if (SolicitarConfirmacaoInternaAsync != null)
+                return SolicitarConfirmacaoInternaAsync(titulo, mensagem, txtSim, txtNao, alerta);
+            return Task.FromResult(false);
+        }
+
+        public List<EntradaLog> ObterHistoricoLogs()
+        {
+            lock (_logLock)
+                return new List<EntradaLog>(_historicoLogs);
+        }
+
+        public void DefinirIgnorarUpdateLauncher(bool valor)
+        {
+#if STORE_BUILD
+            return;
+#else
+            if (EstaOcupado) return;
+            if (_ignorarUpdateLauncher == valor) return;
+            _ignorarUpdateLauncher = valor;
+            if (ModoAdmin)
+            {
+                Log("ADM", _ignorarUpdateLauncher
+                    ? "Trava de atualizaÃ§Ã£o do launcher ignorada (somente aviso)."
+                    : "Trava de atualizaÃ§Ã£o do launcher reativada.", Color.Gold);
+                NotificarEstado();
+            }
+#endif
+        }
+
+        public void DefinirIgnorarUpdateMods(bool valor)
+        {
+            if (EstaOcupado) return;
+            if (_ignorarUpdateMods == valor) return;
+            _ignorarUpdateMods = valor;
+            if (ModoAdmin)
+            {
+                Log("ADM", _ignorarUpdateMods
+                    ? "AtualizaÃ§Ã£o automÃ¡tica e aviso de update de mods ignorados no Modo ADM."
+                    : "AtualizaÃ§Ã£o e aviso de update de mods reativados.", Color.Gold);
+                NotificarEstado();
+            }
+        }
+
+        // ============================================================
+        // INICIALIZAÃ‡ÃƒO E MONITORAMENTO
+        // ============================================================
+        public async Task InicializarSeNecessarioAsync(IWin32Window owner)
+        {
+            if (_inicializado)
+            {
+                NotificarEstado();
+                return;
+            }
+
+            _inicializado = true;
+            _ocupado = true;
+            _tituloOperacao = "Iniciando Gerenciador";
+            _detalheOperacao = "Procurando pasta do R.E.P.O. e consultando GitHub...";
+            DefinirProgresso(0, ProgressBarStyle.Marquee);
+            NotificarEstado();
+
+            Log("INFO", "Iniciando Gerenciador v" + AppConfig.VersaoApp + "...", Color.LightSkyBlue);
+
+            TipoAcesso sessaoSalva = AppConfig.ObterSessaoSalva();
+            if (sessaoSalva == TipoAcesso.Admin)
+            {
+                _acessoAtual = TipoAcesso.Admin;
+                Log("ADM", "SessÃ£o de Administrador restaurada automaticamente.", Color.Gold);
+            }
+            else if (sessaoSalva == TipoAcesso.Beta)
+            {
+                _acessoAtual = TipoAcesso.Beta;
+                Log("BETA", "SessÃ£o de Beta Tester restaurada automaticamente.", Color.Plum);
+            }
+            NotificarEstado();
+
+#if !STORE_BUILD
+            string exePath = Application.ExecutablePath;
+            _ = Task.Run(() => GameStorageService.LimparExecutaveisAntigos(_argsInicio, exePath));
+            _shaExeLocal = await Task.Run(() => GameStorageService.CalcularGitBlobSha1(exePath));
+#endif
+            _pastaJogo = await Task.Run(() => GameStorageService.EncontrarPastaRepo());
+            await Task.Run(() =>
+            {
+                SyncConfigService.MigrarEstruturaLegadaParaNoobSupremo(_pastaJogo, (t, m) => Log(t, m, Color.Gold));
+                GameStorageService.SaneamentoGavetasPosBug(_pastaJogo, ModoAdmin, (t, m) => Log(t, m, Color.Gold));
+                AplicarCorrecaoInicialLogsSeNecessario();
+                GraficoService.GarantirPreferenciaGlobalInicializada(_pastaJogo);
+                GraficoService.CorrigirSeBugadoOuMisto(_pastaJogo, m => Log("GRÃFICO", m, Color.Orange));
+            });
+
+            DefinirStatusOperacao("Iniciando Gerenciador", "Consultando atualizaÃ§Ãµes no GitHub...");
+            await SincronizarEstadoRemotoAsync();
+
+            if (_instaladorDesatualizado)
+            {
+                Log("AVISO", "INSTALADOR DESATUALIZADO! Clique em 'Atualizar Instalador (Nova versÃ£o!)' para continuar.", Color.Salmon);
+                await RecalcularCacheDiscoAsync();
+                _ocupado = false;
+                _tituloOperacao = "";
+                _detalheOperacao = "";
+                DefinirProgresso(0, ProgressBarStyle.Continuous);
+                AtualizarEstadoJogoAberto(notificarSempre: true);
+                _timerVerificacaoPeriodica.Start();
                 _timerMonitorJogo.Start();
                 return;
             }
@@ -2278,223 +2498,3 @@
                         GameStorageService.CopiarDiretorioRecursivo(pastaNsAtual, pastaNsTemp);
                     }
 
-                    GameStorageService.GuardarModsDoAmigoSeExistirem(_pastaJogo, msg => Log("INFO", msg, Color.Gold));
-                    EstadoLocal estadoAnterior = EstadoLocalService.Ler(_pastaJogo);
-                    GameStorageService.RemoverArquivosDeModDaRaiz(_pastaJogo);
-
-                    string gavetaOff = Path.Combine(_pastaJogo, AppConfig.PastaNossoOff);
-                    if (Directory.Exists(gavetaOff)) GameStorageService.ExcluirDiretorioSeguro(gavetaOff);
-
-                    GameStorageService.ExtrairZipDoGitHub(zipTemp, _pastaJogo);
-
-                    if (!string.IsNullOrEmpty(pastaNsTemp) && Directory.Exists(pastaNsTemp))
-                    {
-                        string nsDest = SyncConfigService.CaminhoPastaNoobSupremo(_pastaJogo);
-                        Directory.CreateDirectory(nsDest);
-
-                        foreach (string arq in Directory.GetFiles(pastaNsTemp, "*.*", SearchOption.AllDirectories))
-                        {
-                            string relDentroNs = GameStorageService.ObterCaminhoRelativo(pastaNsTemp, arq);
-                            string relRepo = (AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + relDentroNs).Replace('\\', '/');
-
-                            // NÃ£o restaura arquivos internos de controle (jÃ¡ serÃ£o recriados pelo update)
-                            string nomeArq = Path.GetFileName(relDentroNs);
-                            if (relDentroNs.IndexOf(Path.DirectorySeparatorChar) < 0 &&
-                                (nomeArq.Equals(AppConfig.ArquivoManifesto, StringComparison.OrdinalIgnoreCase) ||
-                                 nomeArq.Equals(AppConfig.ArquivoSyncAssinado, StringComparison.OrdinalIgnoreCase) ||
-                                 nomeArq.Equals(AppConfig.ArquivoLog, StringComparison.OrdinalIgnoreCase) ||
-                                 nomeArq.Equals(AppConfig.ArquivoEstado, StringComparison.OrdinalIgnoreCase)))
-                                continue;
-
-                            string dest = Path.Combine(nsDest, relDentroNs);
-
-                            // Se Ã© arquivo gerenciado do Git (ex.: pack_manifest.json, LogsConfig.txt, NoobPerformeConfig.txt) e veio no ZIP novo, fica com o do ZIP
-                            if (PackManifestService.EhArquivoGerenciadoNoobSupremo(relRepo) && File.Exists(dest))
-                                continue;
-
-                            GameStorageService.CopiarArquivoSeguro(arq, dest);
-                        }
-                    }
-
-                    if (!forcarReinstalacaoLimpa && estadoAnterior.TemChaveLogsCompletos)
-                    {
-                        EstadoLocalService.Atualizar(_pastaJogo, e =>
-                        {
-                            e.LogsCompletos = estadoAnterior.LogsCompletos;
-                            e.TemChaveLogsCompletos = true;
-                        });
-                    }
-                });
-
-                await SincronizarArquivosGrandesAsync(fonte.ArquivosGrandes, modoAdmin: false);
-                await Task.Run(() => FinalizarEstadoModpack(
-                    fonte.EhBeta,
-                    git,
-                    arvoreRemota,
-                    arvoreRemota,
-                    reaplicarModoPublico: false,
-                    aplicarLogs: true));
-                DefinirProgresso(100, ProgressBarStyle.Continuous);
-                Log("OK", "Modpack instalado e HABILITADO com sucesso!", Color.LightGreen);
-                RegistrarConclusao("ModPack Instalado!", "Pacote instalado e habilitado com sucesso. VocÃª jÃ¡ pode abrir o R.E.P.O.");
-            }
-            finally
-            {
-                if (File.Exists(zipTemp)) { try { File.Delete(zipTemp); } catch { } }
-                if (!string.IsNullOrEmpty(pastaNsTemp) && Directory.Exists(pastaNsTemp))
-                {
-                    try { GameStorageService.ExcluirDiretorioSeguro(pastaNsTemp); } catch { }
-                }
-            }
-        }
-
-        private async Task DesabilitarApenasNoobInternoAsync(IWin32Window owner)
-        {
-            if (!ValidarAmbienteAntesDeAlterar(owner)) return;
-
-            if (ModoAdmin)
-            {
-                await DesabilitarModsPrivadosAdminInternoAsync(owner);
-                return;
-            }
-
-            Log("AÃ‡ÃƒO", "--- DESABILITAR APENAS MODS DO NOOBSUPREMO ---", Color.Cyan);
-            bool nossoAtivo = GameStorageService.RaizTemMarcadorNosso(_pastaJogo);
-            string gavetaOff = Path.Combine(_pastaJogo, AppConfig.PastaNossoOff);
-            string pastaBackup = Path.Combine(_pastaJogo, AppConfig.PastaBackupAmigo);
-            bool temBackupPessoal = GameStorageService.PastaTemModsPessoaisReais(pastaBackup);
-            bool temGavetaOff = GameStorageService.GavetaTemNossoModpack(gavetaOff);
-
-            if (!nossoAtivo)
-            {
-                if (temBackupPessoal && (!GameStorageService.PastaTemAlgumItemDeMod(_pastaJogo) || GameStorageService.RaizEhApenasBaseVazia(_pastaJogo) || GameStorageService.RaizTemApenasPastaAdmin(_pastaJogo)))
-                {
-                    await Task.Run(() =>
-                    {
-                        if (GameStorageService.RaizEhApenasBaseVazia(_pastaJogo) || GameStorageService.RaizTemApenasPastaAdmin(_pastaJogo))
-                            GameStorageService.RemoverArquivosDeModDaRaiz(_pastaJogo);
-                        GameStorageService.MoverItensDeMod(pastaBackup, _pastaJogo);
-                        GameStorageService.RemoverPastaSeVazia(pastaBackup);
-                    });
-                    Log("OK", "Mods pessoais restaurados!", Color.LightGreen);
-                    RegistrarConclusao("ModPack Desabilitado!", "Mods do NoobSupremo desabilitados e seus mods pessoais foram restaurados.");
-                }
-                else if (GameStorageService.RaizEhApenasBaseVazia(_pastaJogo) || (GameStorageService.PastaTemAlgumItemDeMod(_pastaJogo) && !GameStorageService.RaizTemApenasPastaAdmin(_pastaJogo)))
-                {
-                    RegistrarConclusao("Estado atual jÃ¡ Ã© esse", "Os mods do NoobSupremo jÃ¡ estÃ£o desabilitados!", sucesso: true);
-                }
-                else if (temGavetaOff)
-                {
-                    List<string> mantidos = await Task.Run(() => GameStorageService.MontarBaseBepInExSemMods(gavetaOff, _pastaJogo));
-                    Log("OK", "BepInEx ativado em modo limpo (" + string.Join(", ", mantidos) + ").", Color.LightGreen);
-                    RegistrarConclusao("ModPack Desabilitado!", "Mods do NoobSupremo desabilitados. Base limpa do BepInEx ativa.");
-                }
-                else
-                {
-                    RegistrarConclusao("Nenhum mod instalado", "Nenhum mod estÃ¡ instalado neste PC no momento.", sucesso: false);
-                }
-                return;
-            }
-
-            bool restaurouPessoais = false;
-            List<string> pluginsBase = new List<string>();
-            await Task.Run(() =>
-            {
-                if (Directory.Exists(gavetaOff)) GameStorageService.ExcluirDiretorioSeguro(gavetaOff);
-                GameStorageService.MoverItensDeMod(_pastaJogo, gavetaOff);
-                if (GameStorageService.PastaTemModsPessoaisReais(pastaBackup))
-                {
-                    GameStorageService.MoverItensDeMod(pastaBackup, _pastaJogo);
-                    GameStorageService.RemoverPastaSeVazia(pastaBackup);
-                    restaurouPessoais = true;
-                }
-                else pluginsBase = GameStorageService.MontarBaseBepInExSemMods(gavetaOff, _pastaJogo);
-            });
-
-            Log("OK", restaurouPessoais
-                ? "Mods do NoobSupremo DESABILITADOS! Seus mods pessoais foram restaurados."
-                : "Mods do NoobSupremo DESABILITADOS! Base limpa BepInEx ativa (" + string.Join(", ", pluginsBase) + ").", Color.LightGreen);
-            RegistrarConclusao("ModPack Desabilitado!", restaurouPessoais ? "Mods do NoobSupremo desabilitados e seus mods pessoais foram restaurados." : "Mods do NoobSupremo desabilitados. Base limpa do BepInEx ativa.");
-        }
-
-        private async Task DesabilitarModsPrivadosAdminInternoAsync(IWin32Window owner)
-        {
-            Log("ADM", "--- ATIVAR MODO PÃšBLICO (VIA Publico.txt -> " + AppConfig.PastaModsPrivados + ") ---", Color.Gold);
-
-            string gavetaOff = Path.Combine(_pastaJogo, AppConfig.PastaNossoOff);
-            bool temNaRaiz = GameStorageService.RaizTemMarcadorNosso(_pastaJogo) ||
-                             (Directory.Exists(Path.Combine(_pastaJogo, AppConfig.PastaBepInEx)) &&
-                              !GameStorageService.RaizEhApenasBaseVazia(_pastaJogo) &&
-                              !GameStorageService.RaizTemApenasPastaAdmin(_pastaJogo));
-            bool temNaGaveta = GameStorageService.GavetaTemNossoModpack(gavetaOff);
-
-            if (!temNaRaiz && !temNaGaveta)
-            {
-                RegistrarConclusao("Nenhum mod instalado", "Nenhum mod estÃ¡ instalado neste PC no momento.\n\nUse 'Baixar / Atualizar' primeiro.", sucesso: false);
-                return;
-            }
-
-            if (!temNaRaiz && temNaGaveta)
-                await Task.Run(() => GameStorageService.TrazerNossoModpackDaGavetaParaRaiz(_pastaJogo, msg => Log("INFO", msg, Color.Gold)));
-
-            await Task.Run(() => SyncConfigService.GarantirEstruturaAdmin(_pastaJogo, (tag, msg) => Log(tag, msg, Color.Gold)));
-            List<string> entradasConfirmadas = await Task.Run(() => SyncConfigService.LerEntradasListaPublico(_pastaJogo));
-
-            if (entradasConfirmadas.Count == 0)
-            {
-                Log("AVISO", "Publico.txt estÃ¡ vazio. Nenhum mod estÃ¡ confirmado para o Modo PÃºblico.", Color.Gold);
-                bool abrirPub = await ConfirmarInternoAsync(
-                    "Lista Publico.txt vazia",
-                    "O arquivo Publico.txt estÃ¡ vazio.\n\nTudo que nÃ£o estiver listado nele serÃ¡ movido para '" + AppConfig.PastaModsPrivados + "'.\n\nDeseja abrir o Publico.txt agora?",
-                    "Abrir Publico.txt", "Cancelar");
-                if (abrirPub)
-                {
-                    _ocupado = false;
-                    AbrirEditarListaPublico(owner);
-                }
-                return;
-            }
-
-            ResultadoAlternanciaServidor res = await Task.Run(() =>
-                SyncConfigService.DesabilitarModsPrivadosAdmin(_pastaJogo, (tag, msg) => Log(tag, msg, Color.Cyan)));
-
-            if (res.ArquivosMovidos == 0 && res.ArquivosReativados == 0)
-            {
-                Log("INFO", "Modo PÃºblico jÃ¡ estÃ¡ ativo.", Color.Silver);
-                RegistrarConclusao("Estado atual jÃ¡ Ã© esse",
-                    $"O Modo PÃºblico jÃ¡ estÃ¡ ativo!\n\nApenas os {res.ArquivosMantidos} arquivo(s) confirmado(s) em Publico.txt estÃ£o em BepInEx\\plugins.",
-                    sucesso: true);
-                return;
-            }
-
-            Log("OK", $"Modo PÃºblico ATIVADO! {res.ArquivosMovidos} arquivo(s) movido(s) para {AppConfig.PastaModsPrivados}, {res.ArquivosMantidos} mantido(s) em plugins ({res.ArquivosReativados} reativado(s)).", Color.LightGreen);
-            RegistrarConclusao("Modo PÃºblico Ativado!", $"{res.ArquivosMovidos} arquivo(s) movido(s) para {AppConfig.PastaModsPrivados}. Apenas os itens de Publico.txt estÃ£o ativos.");
-        }
-
-        private async Task DesabilitarTodosInternoAsync(IWin32Window owner)
-        {
-            if (!ValidarAmbienteAntesDeAlterar(owner)) return;
-            await Task.Run(() => GameStorageService.SaneamentoGavetasPosBug(_pastaJogo, ModoAdmin, (t, m) => Log(t, m, Color.Gold)));
-
-            Log("AÃ‡ÃƒO", "--- DESABILITAR TODOS OS MODS (JOGO ORIGINAL) ---", Color.Cyan);
-            if (!GameStorageService.PastaTemAlgumItemDeMod(_pastaJogo))
-            {
-                RegistrarConclusao("Estado atual jÃ¡ Ã© esse", "Todos os mods jÃ¡ estÃ£o desabilitados!\n\nO R.E.P.O. jÃ¡ estÃ¡ 100% original (vanilla).", sucesso: true);
-                return;
-            }
-
-            bool eraNosso = GameStorageService.RaizTemMarcadorNosso(_pastaJogo);
-            bool eraBaseVazia = GameStorageService.RaizEhApenasBaseVazia(_pastaJogo);
-
-            await Task.Run(() =>
-            {
-                GameStorageService.EncerrarProcessosAuxiliaresDoJogo(_pastaJogo);
-                if (eraNosso || (ModoAdmin && !eraBaseVazia && !GameStorageService.RaizTemApenasPastaAdmin(_pastaJogo)))
-                {
-                    if (ModoAdmin) SyncConfigService.RestaurarModsPrivadosAdmin(_pastaJogo, null);
-                    string gavetaOff = Path.Combine(_pastaJogo, AppConfig.PastaNossoOff);
-                    if (Directory.Exists(gavetaOff)) GameStorageService.ExcluirDiretorioSeguro(gavetaOff);
-                    GameStorageService.MoverItensDeMod(_pastaJogo, gavetaOff);
-                }
-                else if (eraBaseVazia)
-                {

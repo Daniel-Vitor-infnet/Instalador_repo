@@ -1,4 +1,2327 @@
-﻿                return pastaJogo;
+﻿            GameStorageService.LimparPastasVazias(p.ModsPrivados);
+            GameStorageService.RemoverPastaSeVazia(p.ModsPrivados);
+
+            EstadoLocalService.Atualizar(pastaJogo, e =>
+            {
+                e.ModoLobbyAdm = "Completo";
+                e.GravarModoLobbyAdm = true;
+            }, incluirCamposAdmin: true);
+
+            return res;
+        }
+
+        private static void ProcessarRaizComLista(
+            string pastaAtiva,
+            string pastaPrivada,
+            List<string> confirmados,
+            string rotulo,
+            ResultadoAlternanciaServidor res,
+            Action<string, string> aoLog)
+        {
+            if (Directory.Exists(pastaAtiva))
+            {
+                foreach (string arq in Directory.GetFiles(pastaAtiva, "*.*", SearchOption.AllDirectories))
+                {
+                    string rel = GameStorageService.ObterCaminhoRelativo(pastaAtiva, arq);
+                    if (SyncConfigService.ArquivoConfirmadoParaPublico(rel, confirmados))
+                    {
+                        res.ArquivosMantidos++;
+                        continue;
+                    }
+
+                    string destino = Path.Combine(pastaPrivada, rel);
+                    GameStorageService.MoverArquivoSeguro(arq, destino);
+                    res.ArquivosMovidos++;
+                    aoLog?.Invoke("PRIV-OFF", $"[{rotulo}] Movido p/ privados: {rel}");
+                }
+            }
+
+            if (Directory.Exists(pastaPrivada))
+            {
+                foreach (string arq in Directory.GetFiles(pastaPrivada, "*.*", SearchOption.AllDirectories))
+                {
+                    string rel = GameStorageService.ObterCaminhoRelativo(pastaPrivada, arq);
+                    if (!SyncConfigService.ArquivoConfirmadoParaPublico(rel, confirmados))
+                        continue;
+
+                    string destino = Path.Combine(pastaAtiva, rel);
+                    GameStorageService.MoverArquivoSeguro(arq, destino);
+                    res.ArquivosReativados++;
+                    res.ArquivosMantidos++;
+                    aoLog?.Invoke("PUB-ON", $"[{rotulo}] Reativado: {rel}");
+                }
+            }
+        }
+
+        private static void RestaurarSubarvore(
+            string origem,
+            string destinoBase,
+            ResultadoAlternanciaServidor res,
+            Action<string, string> aoLog)
+        {
+            if (!Directory.Exists(origem)) return;
+
+            string[] arquivos = Directory.GetFiles(origem, "*.*", SearchOption.AllDirectories);
+            if (arquivos.Length > 0) Directory.CreateDirectory(destinoBase);
+
+            foreach (string arq in arquivos)
+            {
+                string rel = GameStorageService.ObterCaminhoRelativo(origem, arq);
+                GameStorageService.MoverArquivoSeguro(arq, Path.Combine(destinoBase, rel));
+                res.ArquivosMovidos++;
+                aoLog?.Invoke("PRIV-ON", "Restaurado: " + rel);
+            }
+
+            GameStorageService.LimparPastasVazias(origem);
+            GameStorageService.RemoverPastaSeVazia(origem);
+        }
+
+        // Escaneia plugins, patchers e recursos (ativos + _Mods_Privados) para a janela visual
+        public static List<ItemEscaneadoPublico> EscanearItensParaUi(string pastaJogo)
+        {
+            var lista = new List<ItemEscaneadoPublico>();
+            var p = RepoPaths.De(pastaJogo);
+            var cfg = LerSecoes(pastaJogo);
+            MigrarLayoutPrivadosLegado(pastaJogo);
+
+            ColetarItensSecao(lista, "Plugins", p.Plugins, Path.Combine(p.ModsPrivados, "plugins"), cfg.Plugins, expandirPastaContainer: "holy");
+            ColetarItensSecao(lista, "Patchers", Path.Combine(p.BepInEx, "patchers"), Path.Combine(p.ModsPrivados, "patchers"), cfg.Patchers, expandirPastaContainer: null);
+
+            // Extras em Recursos (qualquer entrada jÃ¡ listada)
+            foreach (string r in cfg.Recursos)
+            {
+                lista.Add(new ItemEscaneadoPublico
+                {
+                    Secao = "Recursos",
+                    Entrada = r,
+                    EhPasta = Directory.Exists(Path.Combine(p.BepInEx, r)),
+                    QtdArquivos = 1,
+                    MarcadoPublico = true
+                });
+            }
+
+            return lista
+                .OrderBy(i => i.Secao)
+                .ThenByDescending(i => i.MarcadoPublico)
+                .ThenBy(i => i.Entrada, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private static void ColetarItensSecao(
+            List<ItemEscaneadoPublico> destino,
+            string secao,
+            string dirAtivo,
+            string dirPrivado,
+            List<string> listaAtual,
+            string expandirPastaContainer)
+        {
+            var contagemPorItem = new Dictionary<string, Tuple<bool, int, string>>(StringComparer.OrdinalIgnoreCase);
+
+            Action<string> registrarRaiz = raiz =>
+            {
+                if (!Directory.Exists(raiz)) return;
+
+                foreach (string arq in Directory.GetFiles(raiz))
+                {
+                    string nome = Path.GetFileName(arq);
+                    contagemPorItem[nome] = Tuple.Create(false, 1, "");
+                }
+
+                foreach (string sub in Directory.GetDirectories(raiz))
+                {
+                    string nomePasta = Path.GetFileName(sub);
+                    // Se for pasta container com DLLs individuais (ex.: "holy"), lista cada item interno se o usuÃ¡rio jÃ¡ lista individualmente
+                    if (!string.IsNullOrEmpty(expandirPastaContainer) &&
+                        nomePasta.Equals(expandirPastaContainer, StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (string arqInterno in Directory.GetFiles(sub))
+                        {
+                            string nomeInt = Path.GetFileName(arqInterno);
+                            contagemPorItem[nomeInt] = Tuple.Create(false, 1, "em " + nomePasta + "\\");
+                        }
+                        foreach (string subInterna in Directory.GetDirectories(sub))
+                        {
+                            string subNome = Path.GetFileName(subInterna);
+                            int qtdSub = Directory.GetFiles(subInterna, "*.*", SearchOption.AllDirectories).Length;
+                            contagemPorItem[subNome] = Tuple.Create(true, qtdSub, "em " + nomePasta + "\\");
+                        }
+                        continue;
+                    }
+
+                    int qtd = Directory.GetFiles(sub, "*.*", SearchOption.AllDirectories).Length;
+                    int bundles = Directory.GetFiles(sub, "*.repobundle", SearchOption.AllDirectories).Length;
+                    string desc = bundles > 0 ? $"{bundles} bundle(s)" : "";
+                    if (contagemPorItem.TryGetValue(nomePasta, out var prev))
+                        contagemPorItem[nomePasta] = Tuple.Create(true, prev.Item2 + qtd, string.IsNullOrEmpty(desc) ? prev.Item3 : desc);
+                    else
+                        contagemPorItem[nomePasta] = Tuple.Create(true, qtd, desc);
+                }
+            };
+
+            registrarRaiz(dirAtivo);
+            registrarRaiz(dirPrivado);
+
+            foreach (var kv in contagemPorItem)
+            {
+                bool marcado = listaAtual.Contains(kv.Key, StringComparer.OrdinalIgnoreCase);
+                destino.Add(new ItemEscaneadoPublico
+                {
+                    Secao = secao,
+                    Entrada = kv.Key,
+                    EhPasta = kv.Value.Item1,
+                    QtdArquivos = kv.Value.Item2,
+                    Descricao = kv.Value.Item3,
+                    MarcadoPublico = marcado
+                });
+            }
+
+            // MantÃ©m visÃ­veis entradas que estÃ£o no Publico.txt mesmo se temporariamente ausentes do disco
+            foreach (string ent in listaAtual)
+            {
+                if (!contagemPorItem.ContainsKey(ent))
+                {
+                    destino.Add(new ItemEscaneadoPublico
+                    {
+                        Secao = secao,
+                        Entrada = ent,
+                        EhPasta = ent.IndexOf('.') < 0,
+                        QtdArquivos = 0,
+                        Descricao = "nÃ£o encontrado no disco",
+                        MarcadoPublico = true
+                    });
+                }
+            }
+        }
+    }
+
+    internal sealed class FormGerenciarModoPublico : Form
+    {
+        private readonly string _pastaJogo;
+        private List<ItemEscaneadoPublico> _todosItens;
+        private ComboBox cmbSecao;
+        private TextBox txtBusca;
+        private CheckedListBox lstItens;
+        private Label lblResumo;
+        private bool _preenchendo;
+
+        public bool SalvouAlteracoes { get; private set; }
+
+        public FormGerenciarModoPublico(string pastaJogo)
+        {
+            _pastaJogo = pastaJogo;
+            _todosItens = PublicoAdminService.EscanearItensParaUi(_pastaJogo);
+            MontarUi();
+            AplicarFiltro();
+        }
+
+        private void MontarUi()
+        {
+            Text = "Gerenciar Modo PÃºblico (Publico.txt â€” Plugins, Patchers e Recursos)";
+            ClientSize = new Size(720, 520);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = Color.FromArgb(14, 17, 22);
+            ForeColor = Color.FromArgb(242, 244, 248);
+            Font = new Font("Segoe UI", 9F);
+
+            var lblInfo = new Label
+            {
+                Location = new Point(14, 12),
+                Size = new Size(692, 20),
+                ForeColor = Color.FromArgb(147, 197, 253),
+                Font = new Font("Segoe UI", 8.75F, FontStyle.Bold),
+                Text = "Marque o que DEVE ficar ativo no Modo PÃºblico. Todo o resto vai automaticamente para _Mods_Privados."
+            };
+
+            cmbSecao = new ComboBox
+            {
+                Location = new Point(14, 40),
+                Size = new Size(160, 24),
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(22, 26, 35),
+                ForeColor = Color.White
+            };
+            cmbSecao.Items.AddRange(new object[] { "Plugins", "Patchers", "Recursos", "Todas as seÃ§Ãµes" });
+            cmbSecao.SelectedIndex = 0;
+            cmbSecao.SelectedIndexChanged += (s, e) => AplicarFiltro();
+
+            txtBusca = new TextBox
+            {
+                Location = new Point(182, 41),
+                Size = new Size(372, 23),
+                BackColor = Color.FromArgb(18, 22, 29),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            txtBusca.TextChanged += (s, e) => AplicarFiltro();
+
+            var btnAbrirTxt = CriarBtn("Abrir .txt (Bloco Notas)", new Point(562, 39), new Size(144, 26), Color.FromArgb(44, 50, 62));
+            btnAbrirTxt.Click += (s, e) =>
+            {
+                string caminho = SyncConfigService.GarantirArquivoListaPublico(_pastaJogo);
+                Process.Start(new ProcessStartInfo("notepad.exe", "\"" + caminho + "\"") { UseShellExecute = true });
+            };
+
+            lblResumo = new Label
+            {
+                Location = new Point(14, 72),
+                Size = new Size(692, 18),
+                ForeColor = Color.FromArgb(251, 191, 36),
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold)
+            };
+
+            lstItens = new CheckedListBox
+            {
+                Location = new Point(14, 94),
+                Size = new Size(692, 368),
+                CheckOnClick = true,
+                IntegralHeight = false,
+                BackColor = Color.FromArgb(18, 22, 29),
+                ForeColor = Color.FromArgb(236, 240, 246),
+                BorderStyle = BorderStyle.FixedSingle,
+                Font = new Font("Consolas", 8.75F)
+            };
+            lstItens.ItemCheck += (s, e) =>
+            {
+                if (_preenchendo) return;
+                if (lstItens.Items[e.Index] is ItemEscaneadoPublico it)
+                {
+                    it.MarcadoPublico = (e.NewValue == CheckState.Checked);
+                    BeginInvoke(new Action(AtualizarResumo));
+                }
+            };
+
+            var btnSalvar = CriarBtn("Salvar Publico.txt", new Point(14, 474), new Size(180, 34), Color.FromArgb(21, 128, 61));
+            btnSalvar.Click += (s, e) => SalvarEFechar();
+
+            var btnFechar = CriarBtn("Cancelar", new Point(606, 474), new Size(100, 34), Color.FromArgb(44, 50, 62));
+            btnFechar.Click += (s, e) => Close();
+
+            Controls.AddRange(new Control[] { lblInfo, cmbSecao, txtBusca, btnAbrirTxt, lblResumo, lstItens, btnSalvar, btnFechar });
+        }
+
+        private void AplicarFiltro()
+        {
+            _preenchendo = true;
+            try
+            {
+                lstItens.Items.Clear();
+                string sec = cmbSecao.SelectedIndex == 0 ? "Plugins"
+                    : (cmbSecao.SelectedIndex == 1 ? "Patchers"
+                    : (cmbSecao.SelectedIndex == 2 ? "Recursos" : ""));
+                string busca = (txtBusca.Text ?? "").Trim();
+
+                foreach (var it in _todosItens)
+                {
+                    if (!string.IsNullOrEmpty(sec) && !string.Equals(it.Secao, sec, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (busca.Length > 0 && it.Entrada.IndexOf(busca, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+
+                    lstItens.Items.Add(it, it.MarcadoPublico);
+                }
+            }
+            finally { _preenchendo = false; }
+
+            AtualizarResumo();
+        }
+
+        private void AtualizarResumo()
+        {
+            int p = _todosItens.Count(i => i.Secao == "Plugins" && i.MarcadoPublico);
+            int pa = _todosItens.Count(i => i.Secao == "Patchers" && i.MarcadoPublico);
+            int r = _todosItens.Count(i => i.Secao == "Recursos" && i.MarcadoPublico);
+            lblResumo.Text = $"Confirmados no PÃºblico -> Plugins: {p}  |  Patchers: {pa}  |  Recursos: {r}  (exibindo {lstItens.Items.Count} item(ns))";
+        }
+
+        private void SalvarEFechar()
+        {
+            var cfg = new ConfigPublicoSecoes();
+            foreach (var it in _todosItens)
+            {
+                if (!it.MarcadoPublico) continue;
+                if (it.Secao == "Patchers") cfg.Patchers.Add(it.Entrada);
+                else if (it.Secao == "Recursos") cfg.Recursos.Add(it.Entrada);
+                else cfg.Plugins.Add(it.Entrada);
+            }
+
+            PublicoAdminService.SalvarSecoes(_pastaJogo, cfg);
+            SalvouAlteracoes = true;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        private static Button CriarBtn(string txt, Point loc, Size sz, Color back)
+        {
+            var b = new Button
+            {
+                Text = txt,
+                Location = loc,
+                Size = sz,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = back,
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            b.FlatAppearance.BorderColor = Color.FromArgb(70, 80, 98);
+            b.FlatAppearance.BorderSize = 1;
+            return b;
+        }
+    }
+}
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\README_MICROSOFT_STORE.md =====
+# RepoModManager â€” Builds Standalone (.exe) e Microsoft Store (MSIX)
+
+Este projeto usa um Ãºnico cÃ³digo-fonte para gerar duas versÃµes do instalador:
+
+- **VersÃ£o Original (.exe Standalone):** distribuÃ­da via GitHub, com auto-updater prÃ³prio e ferramentas locais de Git (ADM).
+- **VersÃ£o Microsoft Store (.msix):** empacotada e assinada pela prÃ³pria Microsoft para eliminar os bloqueios do navegador, SmartScreen e Smart App Control no Windows 10/11.
+
+## Por que existe a regra `STORE_BUILD`?
+
+A Microsoft Store proÃ­be que aplicativos publicados na loja:
+
+- Baixem e substituam o prÃ³prio executÃ¡vel (`.exe`) fora da loja;
+- Tentem gravar ou renomear arquivos dentro da pasta de instalaÃ§Ã£o do aplicativo (`WindowsApps`, que Ã© somente leitura);
+- Executem ferramentas locais de desenvolvimento (como `git.exe` em caminhos fixos) sem necessidade para o usuÃ¡rio final.
+
+Para respeitar essas regras sem duplicar o projeto, o cÃ³digo usa a diretiva de compilaÃ§Ã£o condicional `#if STORE_BUILD`:
+
+| Funcionalidade | VersÃ£o Original (`.exe`) | VersÃ£o Microsoft Store (`STORE_BUILD`) |
+| :--- | :--- | :--- |
+| Baixar / Atualizar mods direto do GitHub | Ativo | Ativo |
+| Habilitar / Desabilitar mods e Modo PÃºblico (ADM) | Ativo | Ativo |
+| Login ADM / Beta e troca EstÃ¡vel â†” Beta | Ativo | Ativo |
+| Perfil GrÃ¡fico Global (Batata / Desempenho / Original / Qualidade) | Ativo | Ativo |
+| Print da janela do instalador direto para o Ctrl+V (Win 10/11) | Ativo | Ativo |
+| Envio de Logs, Analisador de Logs e `estado.txt` | Ativo | Ativo |
+| Atualizar Launcher (auto-update do `.exe`) | Ativo | CÃ³digo removido do binÃ¡rio (botÃ£o exibe aviso `"Apenas versÃ£o original exe"`; updates vÃªm pela Store) |
+| Promover Beta â†’ EstÃ¡vel (Git local) | Ativo | CÃ³digo removido do binÃ¡rio (botÃ£o exibe aviso `"Apenas versÃ£o original exe"`) |
+| Ignorar trava do launcher (ADM) | Ativo | Desativado (nÃ£o existe trava de launcher na Store) |
+
+> **Importante:** Tudo o que estÃ¡ dentro de `#if !STORE_BUILD` Ã© descartado pelo compilador antes de gerar o executÃ¡vel da Store. O visual da interface permanece idÃªntico nas duas versÃµes.
+
+## Como compilar as duas versÃµes
+
+### 1. Compilar a versÃ£o Original (`.exe` para GitHub)
+
+```powershell
+dotnet build RepoModManager.csproj -c Release
+```
+
+### 2. Compilar a versÃ£o Microsoft Store (`STORE_BUILD`)
+
+```powershell
+dotnet build RepoModManager.csproj -c Release -p:StoreBuild=true
+```
+
+### 3. Gerar o pacote `.msix` e `.msixupload` (Partner Center)
+
+Na pasta irmÃ£ `..\RepoModManager.Package`, execute:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ..\RepoModManager.Package\gerar_msix.ps1
+```
+
+Isso compila a build `STORE_BUILD` em uma pasta isolada (sem sobrescrever o `.exe` standalone) e gera o `.msix` e o `.msixupload` prontos para envio em `..\RepoModManager.Package\dist\`.
+
+> Para regenerar os Ã­cones PNG da Store caso troque o `icone.ico`, rode `..\RepoModManager.Package\gerar_assets.ps1`.
+
+## Notas para CertificaÃ§Ã£o (Partner Center)
+
+Ao enviar o pacote `.msix` na Microsoft Store, informe nas **Notas para certificaÃ§Ã£o**:
+
+- O aplicativo Ã© um gerenciador de mods para o jogo R.E.P.O. que sincroniza arquivos de mods e configuraÃ§Ãµes escolhidos pelo usuÃ¡rio na pasta local do jogo (Steam).
+- A permissÃ£o `runFullTrust` Ã© necessÃ¡ria exclusivamente para ler e gravar arquivos na pasta de instalaÃ§Ã£o do jogo selecionada pelo usuÃ¡rio.
+- O aplicativo nÃ£o realiza auto-atualizaÃ§Ã£o do prÃ³prio executÃ¡vel (todas as atualizaÃ§Ãµes do app sÃ£o distribuÃ­das pela Microsoft Store).
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>10.5.0</Version>
+    <AssemblyVersion>10.5.0</AssemblyVersion>
+    <FileVersion>10.5.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261204_175807.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>5.2.0</Version>
+    <AssemblyVersion>5.2.0</AssemblyVersion>
+    <FileVersion>5.2.0</FileVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261204_231817.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>5.2.0</Version>
+    <AssemblyVersion>5.2.0</AssemblyVersion>
+    <FileVersion>5.2.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261205_145151.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>6.0.0</Version>
+    <AssemblyVersion>6.0.0</AssemblyVersion>
+    <FileVersion>6.0.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261205_193644.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>7.0.0</Version>
+    <AssemblyVersion>7.0.0</AssemblyVersion>
+    <FileVersion>7.0.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261206_192438.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>7.2.0</Version>
+    <AssemblyVersion>7.2.0</AssemblyVersion>
+    <FileVersion>7.2.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261207_100340.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>8.0.0</Version>
+    <AssemblyVersion>8.0.0</AssemblyVersion>
+    <FileVersion>8.0.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261207_105351.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>8.2.0</Version>
+    <AssemblyVersion>8.2.0</AssemblyVersion>
+    <FileVersion>8.2.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261207_163249.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>9.0.0</Version>
+    <AssemblyVersion>9.0.0</AssemblyVersion>
+    <FileVersion>9.0.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261208_020844.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>9.1.0</Version>
+    <AssemblyVersion>9.1.0</AssemblyVersion>
+    <FileVersion>9.1.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261208_155443.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>9.2.0</Version>
+    <AssemblyVersion>9.2.0</AssemblyVersion>
+    <FileVersion>9.2.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoModManager.csproj.20261208_193548.bak =====
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>icone.ico</ApplicationIcon>
+    <AssemblyTitle>Gerenciador de Mods - R.E.P.O. (NoobSupremo)</AssemblyTitle>
+    <Product>Gerenciador de Mods REPO - NoobSupremo</Product>
+    <Version>10.0.0</Version>
+    <AssemblyVersion>10.0.0</AssemblyVersion>
+    <FileVersion>10.0.0</FileVersion>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(StoreBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);STORE_BUILD</DefineConstants>
+    <IntermediateOutputPath>obj\Store\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>bin\Store\$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Interfaces_Arquivo\**\*.cs" />
+    <Compile Remove="RepoPromotionService.cs" Condition="'$(StoreBuild)' == 'true'" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+</Project>
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoPaths.cs =====
+using System;
+using System.IO;
+
+namespace RepoModManager
+{
+    internal sealed class RepoPaths
+    {
+        public string Root { get; }
+
+        public RepoPaths(string pastaBase)
+        {
+            Root = pastaBase ?? "";
+        }
+
+        public static RepoPaths De(string pastaBase) => new RepoPaths(pastaBase);
+
+        // Pastas principais
+        public string BepInEx => Path.Combine(Root, AppConfig.PastaBepInEx);
+        public string Plugins => Path.Combine(BepInEx, "plugins");
+        public string Config => Path.Combine(BepInEx, "config");
+        public string Cache => Path.Combine(BepInEx, "cache");
+        public string GraficoOrigem => Path.Combine(BepInEx, GraficoService.PastaGrafico);
+        public string GraficoAtivo => Path.Combine(Plugins, GraficoService.PastaGrafico);
+
+        // Central NoobSupremo (tudo organizado aqui dentro)
+        public string NoobSupremo => Path.Combine(BepInEx, AppConfig.PastaNoobSupremo);
+        public string NoobLogDir => Path.Combine(NoobSupremo, AppConfig.PastaNoobLog);
+        public string NoobPerformeDir => Path.Combine(NoobSupremo, AppConfig.PastaNoobPerforme);
+        public string AdminDir => Path.Combine(NoobSupremo, AppConfig.PastaAdmin);
+
+        // Arquivos gerenciados dentro de BepInEx\NoobSupremo
+        public string PackManifestJson => Path.Combine(NoobSupremo, AppConfig.ArquivoPackManifest);
+        public string EstadoTxt => Path.Combine(NoobSupremo, AppConfig.ArquivoEstado);
+        public string ManifestoTxt => Path.Combine(NoobSupremo, AppConfig.ArquivoManifesto);
+        public string LargeManifestoTxt => Path.Combine(NoobSupremo, AppConfig.ArquivoManifestoGrandesLocal);
+        public string ModpackLogTxt => Path.Combine(NoobSupremo, AppConfig.ArquivoLog);
+        public string NetSyncDat => Path.Combine(NoobSupremo, AppConfig.ArquivoSyncAssinado);
+        public string NetSyncDatLegado => Path.Combine(Cache, AppConfig.ArquivoSyncAssinado);
+        public string NetRulesDat => Path.Combine(NoobSupremo, AppConfig.ArquivoNetRules);
+        public string LogsConfigTxt => Path.Combine(NoobLogDir, AppConfig.ArquivoLogsConfig);
+        public string NoobPerformeConfigTxt => Path.Combine(NoobPerformeDir, AppConfig.ArquivoNoobPerformeConfig);
+        public string NoobPerformeConfigLegadoTxt => Path.Combine(NoobPerformeDir, AppConfig.ArquivoNoobPerformeConfigLegado);
+
+        // Arquivos exclusivos do ADM dentro de BepInEx\NoobSupremo\Admin
+        public string WhitelistHostCfg => Path.Combine(AdminDir, AppConfig.ArquivoWhitelistHost);
+        public string WhitelistHostLegadoCfg => Path.Combine(BepInEx, AppConfig.PastaAdmin, AppConfig.ArquivoWhitelistHost);
+        public string ListaPublicoTxt => Path.Combine(AdminDir, AppConfig.ArquivoListaPublico);
+
+        // Gavetas na raiz do jogo
+        public string GavetaOff => Path.Combine(Root, AppConfig.PastaNossoOff);
+        public string GavetaOffLegado => Path.Combine(Root, AppConfig.PastaNossoOffLegado);
+        public string BackupAmigo => Path.Combine(Root, AppConfig.PastaBackupAmigo);
+        public string BackupEstavel => Path.Combine(Root, AppConfig.PastaBackupEstavel);
+        public string BackupBeta => Path.Combine(Root, AppConfig.PastaBackupBeta);
+        public string ModsPrivados => Path.Combine(Root, AppConfig.PastaModsPrivados);
+        public string LargeFilesJson => Path.Combine(Root, AppConfig.ArquivoManifestoGrandes);
+
+        // Legados (apenas para migraÃ§Ã£o)
+        public string DadosInternosLegado => Path.Combine(Root, AppConfig.PastaDadosInternos);
+        public string AdminLegado => Path.Combine(BepInEx, AppConfig.PastaAdmin);
+        public string CheckPublicPrivadoLegado => Path.Combine(AdminLegado, AppConfig.PastaCheckPublic, AppConfig.PastaCheckPublicPrivado);
+
+        public string GraficoPerfilOrigem(string perfil) => Path.Combine(GraficoOrigem, perfil);
+
+        // Resolve o arquivo de performance aceitando o nome novo corrigido e fazendo fallback para o legado
+        public string ResolverNoobPerformeConfigTxt()
+        {
+            if (File.Exists(NoobPerformeConfigTxt))
+                return NoobPerformeConfigTxt;
+            if (File.Exists(NoobPerformeConfigLegadoTxt))
+                return NoobPerformeConfigLegadoTxt;
+            return NoobPerformeConfigTxt;
+        }
+
+        public string CombinarRelativo(string caminhoRelativoComBarras)
+        {
+            return Path.Combine(Root, (caminhoRelativoComBarras ?? "").Replace('/', Path.DirectorySeparatorChar));
+        }
+    }
+}
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\RepoPromotionService.cs =====
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace RepoModManager
+{
+    internal sealed class PlanoPromocaoBeta
+    {
+        public string PastaRepoEstavel { get; set; } = "";
+        public InfoCommitRemoto CommitBeta { get; set; }
+        public Dictionary<string, string> ArquivosBeta { get; set; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        public List<string> Adicionados { get; set; } = new List<string>();
+        public List<string> ModificadosMod { get; set; } = new List<string>();
+        public List<string> ModificadosConfig { get; set; } = new List<string>();
+        public List<string> Removidos { get; set; } = new List<string>();
+        public int Inalterados { get; set; }
+        public int ProtegidosIgnorados { get; set; }
+
+        public int TotalParaBaixar => Adicionados.Count + ModificadosMod.Count + ModificadosConfig.Count;
+        public int TotalMudancas => TotalParaBaixar + Removidos.Count;
+    }
+
+    internal sealed class ResultadoComandoGit
+    {
+        public int ExitCode { get; set; }
+        public string StdOut { get; set; } = "";
+        public string StdErr { get; set; } = "";
+        public bool Sucesso => ExitCode == 0;
+    }
+
+    internal static class RepoPromotionService
+    {
+        public static string ObterPastaRepoEstavelSalvaOuPadrao()
+        {
+            try
+            {
+                if (File.Exists(AppConfig.CaminhoConfigRepoEstavelLocal))
+                {
+                    string salvo = File.ReadAllText(AppConfig.CaminhoConfigRepoEstavelLocal, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(salvo) && Directory.Exists(salvo))
+                        return salvo;
+                }
+            }
+            catch { }
+
+            if (Directory.Exists(AppConfig.PastaRepoEstavelPadrao))
+                return AppConfig.PastaRepoEstavelPadrao;
+
+            return "";
+        }
+
+        public static void SalvarPastaRepoEstavel(string pasta)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(pasta)) return;
+                Directory.CreateDirectory(AppConfig.PastaDadosAppLocal);
+                File.WriteAllText(AppConfig.CaminhoConfigRepoEstavelLocal, pasta.Trim(), AppConfig.Utf8SemBom);
+            }
+            catch { }
+        }
+
+        public static bool ValidarPastaRepoEstavel(string pasta, out string erro, out string remoteUrl)
+        {
+            erro = null;
+            remoteUrl = "";
+
+            if (string.IsNullOrWhiteSpace(pasta) || !Directory.Exists(pasta))
+            {
+                erro = "A pasta local do repositÃ³rio EstÃ¡vel nÃ£o foi encontrada.";
+                return false;
+            }
+
+            if (!Directory.Exists(Path.Combine(pasta, ".git")))
+            {
+                erro = "A pasta selecionada nÃ£o Ã© um repositÃ³rio Git vÃ¡lido (pasta .git ausente).";
+                return false;
+            }
+
+            var resGit = ExecutarGit(pasta, "remote get-url origin");
+            if (!resGit.Sucesso)
+            {
+                erro = "NÃ£o foi possÃ­vel consultar o remote Git (verifique se o Git estÃ¡ instalado no Windows): " +
+                       (string.IsNullOrWhiteSpace(resGit.StdErr) ? resGit.StdOut : resGit.StdErr);
+                return false;
+            }
+
+            remoteUrl = resGit.StdOut.Trim();
+
+            // ProteÃ§Ã£o explÃ­cita: nunca deixar promover por engano em cima do prÃ³prio repositÃ³rio BETA
+            if (remoteUrl.IndexOf(AppConfig.GitHubRepoBeta, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                erro = "A pasta selecionada aponta para o repositÃ³rio BETA (" + remoteUrl + "), nÃ£o para o EstÃ¡vel (" + AppConfig.GitHubRepo + ").";
+                return false;
+            }
+
+            if (remoteUrl.IndexOf(AppConfig.GitHubRepo, StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                erro = "O remote 'origin' da pasta (" + remoteUrl + ") nÃ£o corresponde ao repositÃ³rio EstÃ¡vel esperado (" + AppConfig.GitHubRepo + ").";
+                return false;
+            }
+
+            return true;
+        }
+
+        // Itens exclusivos do repositorio Estavel (NUNCA baixar do Beta e NUNCA apagar do Estavel)
+        public static bool DeveProtegerNoEstavel(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            if (norm.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaInstaladorRepo + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals("PRIVACIDADE.md", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        // Lixo de runtime, cache, logs, backups e pasta Admin (NUNCA vem do Beta e E REMOVIDO se sobrar no Estavel)
+        public static bool EhLixoProibidoNaPromocao(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            string[] prefixosPasta =
+            {
+                AppConfig.PastaBepInEx + "/cache",
+                AppConfig.PastaBepInEx + "/" + AppConfig.PastaAdmin,
+                AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.PastaAdmin,
+                AppConfig.PastaModsPrivados,
+                AppConfig.PastaNossoOff,
+                AppConfig.PastaNossoOffLegado,
+                AppConfig.PastaBackupEstavel,
+                AppConfig.PastaBackupBeta,
+                AppConfig.PastaBackupAmigo,
+                AppConfig.PastaDadosInternos,
+                AppConfig.PastaArquivosGrandesRepo
+            };
+
+            foreach (string pref in prefixosPasta)
+            {
+                if (norm.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
+                    norm.StartsWith(pref + "/", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            string ns = AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/";
+            string[] arquivosExatos =
+            {
+                ns + AppConfig.ArquivoEstado,
+                ns + AppConfig.ArquivoManifesto,
+                ns + AppConfig.ArquivoManifestoGrandesLocal,
+                ns + AppConfig.ArquivoSyncAssinado,
+                ns + AppConfig.ArquivoLog,
+                AppConfig.ArquivoLog,
+                AppConfig.PastaBepInEx + "/LogOutput.log",
+                AppConfig.PastaBepInEx + "/LogSmart.log",
+                AppConfig.PastaBepInEx + "/" + AppConfig.ArquivoNoobLog
+            };
+
+            foreach (string arq in arquivosExatos)
+            {
+                if (norm.Equals(arq, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            if (norm.StartsWith(ns + AppConfig.PastaNoobLog + "/", StringComparison.OrdinalIgnoreCase) &&
+                norm.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith("/" + AppConfig.ArquivoMarcadorNosso, StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/" + AppConfig.ArquivoMarcadorBeta, StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/" + AppConfig.ArquivoMarcadorBase, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".large_tmp", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".old_update", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        public static bool DeveIgnorarNaPromocaoGit(string caminhoRelativo)
+        {
+            return DeveProtegerNoEstavel(caminhoRelativo) || EhLixoProibidoNaPromocao(caminhoRelativo);
+        }
+
+        public static PlanoPromocaoBeta CalcularPlanoPromocao(
+            string pastaRepoEstavel,
+            InfoCommitRemoto commitBeta,
+            Dictionary<string, string> arquivosBeta)
+        {
+            var plano = new PlanoPromocaoBeta
+            {
+                PastaRepoEstavel = pastaRepoEstavel,
+                CommitBeta = commitBeta,
+                ArquivosBeta = new Dictionary<string, string>(arquivosBeta, StringComparer.OrdinalIgnoreCase)
+            };
+
+            // 1. Mapeia todos os arquivos de modpack existentes no repositÃ³rio EstÃ¡vel local
+            //    (arquivos ignorados como .git, RepoModManager.exe, .gitignore, README, Admin etc. NUNCA entram no diff)
+            var arquivosLocais = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string arquivoDisco in Directory.GetFiles(pastaRepoEstavel, "*.*", SearchOption.AllDirectories))
+            {
+                string relWin = GameStorageService.ObterCaminhoRelativo(pastaRepoEstavel, arquivoDisco);
+                string rel = relWin.Replace('\\', '/');
+
+                if (DeveProtegerNoEstavel(rel))
+                {
+                    plano.ProtegidosIgnorados++;
+                    continue;
+                }
+
+                if (EhLixoProibidoNaPromocao(rel))
+                {
+                    plano.Removidos.Add(rel);
+                    continue;
+                }
+
+                arquivosLocais[rel] = arquivoDisco;
+            }
+
+            // 2. Compara cada arquivo do Beta (online) com o EstÃ¡vel local via SHA-1 de blob Git
+            foreach (var par in arquivosBeta.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                string rel = par.Key.Replace('\\', '/');
+                if (DeveIgnorarNaPromocaoGit(rel))
+                    continue;
+
+                string shaBeta = par.Value;
+
+                if (!arquivosLocais.TryGetValue(rel, out string caminhoLocal) || !File.Exists(caminhoLocal))
+                {
+                    plano.Adicionados.Add(rel);
+                    continue;
+                }
+
+                string shaLocal = GameStorageService.CalcularGitBlobSha1(caminhoLocal);
+                if (string.Equals(shaLocal, shaBeta, StringComparison.OrdinalIgnoreCase))
+                {
+                    plano.Inalterados++;
+                }
+                else if (SyncConfigService.EhItemPastaConfig(rel))
+                {
+                    plano.ModificadosConfig.Add(rel);
+                }
+                else
+                {
+                    plano.ModificadosMod.Add(rel);
+                }
+            }
+
+            // 3. Identifica arquivos de modpack que existem no EstÃ¡vel mas foram removidos do Beta
+            foreach (var par in arquivosLocais.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
+            {
+                if (!arquivosBeta.ContainsKey(par.Key))
+                    plano.Removidos.Add(par.Key);
+            }
+
+            return plano;
+        }
+
+        public static string GerarMensagemCommitSugerida(PlanoPromocaoBeta plano, out string corpoDetalhado)
+        {
+            string curto = plano.CommitBeta != null && !string.IsNullOrEmpty(plano.CommitBeta.CommitCurto)
+                ? plano.CommitBeta.CommitCurto
+                : "beta";
+
+            var partes = new List<string>();
+            if (plano.Adicionados.Count > 0) partes.Add($"+{plano.Adicionados.Count} adicionado(s)");
+            if (plano.ModificadosMod.Count > 0) partes.Add($"{plano.ModificadosMod.Count} mod(s)/arquivo(s) atualizado(s)");
+            if (plano.ModificadosConfig.Count > 0) partes.Add($"{plano.ModificadosConfig.Count} config(s) atualizada(s)");
+            if (plano.Removidos.Count > 0) partes.Add($"-{plano.Removidos.Count} removido(s)");
+
+            string resumo = partes.Count > 0 ? string.Join(", ", partes) : "sincronizacao com o canal Beta";
+            string titulo = $"Promove updates do Beta ({curto}): {resumo}";
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Origem: {AppConfig.GitHubRepoBeta} @ {curto}");
+            if (plano.CommitBeta != null && !string.IsNullOrWhiteSpace(plano.CommitBeta.Mensagem))
+                sb.AppendLine($"Ultimo commit Beta: {plano.CommitBeta.Mensagem.Trim()}");
+            sb.AppendLine();
+
+            AnexarSecaoResumo(sb, "Adicionados", plano.Adicionados, 25);
+            AnexarSecaoResumo(sb, "Atualizados (mods/arquivos)", plano.ModificadosMod, 25);
+            AnexarSecaoResumo(sb, "Atualizados (configs)", plano.ModificadosConfig, 25);
+            AnexarSecaoResumo(sb, "Removidos", plano.Removidos, 25);
+
+            corpoDetalhado = sb.ToString().Trim();
+            return titulo;
+        }
+
+        private static void AnexarSecaoResumo(StringBuilder sb, string titulo, List<string> itens, int limite)
+        {
+            if (itens == null || itens.Count == 0) return;
+            sb.AppendLine($"{titulo} ({itens.Count}):");
+            int qtd = Math.Min(itens.Count, limite);
+            for (int i = 0; i < qtd; i++)
+                sb.AppendLine("- " + itens[i]);
+            if (itens.Count > limite)
+                sb.AppendLine($"- ... e mais {itens.Count - limite} arquivo(s)");
+            sb.AppendLine();
+        }
+
+        public static async Task AplicarPlanoNoDiscoAsync(
+            PlanoPromocaoBeta plano,
+            Action<int, bool> aoProgresso,
+            Action<string, string> aoLog)
+        {
+            var paraBaixar = new List<string>();
+            paraBaixar.AddRange(plano.Adicionados);
+            paraBaixar.AddRange(plano.ModificadosMod);
+            paraBaixar.AddRange(plano.ModificadosConfig);
+
+            if (paraBaixar.Count > 0)
+            {
+                if (paraBaixar.Count <= AppConfig.LimiteArquivosDownloadIndividual)
+                {
+                    aoProgresso?.Invoke(0, false);
+                    for (int i = 0; i < paraBaixar.Count; i++)
+                    {
+                        string rel = paraBaixar[i];
+                        byte[] bytes = await GitHubService.BaixarArquivoRawAsync(plano.CommitBeta.CommitSha, rel, AppConfig.GitHubRepoBeta);
+                        string destino = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, rel);
+                        await Task.Run(() => GameStorageService.EscreverBytesSeguro(destino, bytes));
+
+                        int pct = (int)Math.Round(((i + 1) * 100.0) / paraBaixar.Count);
+                        aoProgresso?.Invoke(pct, false);
+                    }
+                }
+                else
+                {
+                    string zipTemp = Path.Combine(Path.GetTempPath(), "repo_promote_beta_" + Guid.NewGuid().ToString("N") + ".zip");
+                    try
+                    {
+                        aoProgresso?.Invoke(0, false);
+                        aoLog?.Invoke("INFO", $"Baixando pacote Beta ({AppConfig.GitHubRepoBeta}) para aplicar {paraBaixar.Count} arquivo(s)...");
+                        await GitHubService.ObterOuBaixarZipCommitAsync(
+                            plano.CommitBeta.CommitSha,
+                            AppConfig.GitHubRepoBeta,
+                            zipTemp,
+                            aoProgresso);
+
+                        aoProgresso?.Invoke(0, true);
+                        var conjunto = new HashSet<string>(paraBaixar, StringComparer.OrdinalIgnoreCase);
+
+                        await Task.Run(() =>
+                        {
+                            using (ZipArchive archive = ZipFile.OpenRead(zipTemp))
+                            {
+                                foreach (ZipArchiveEntry entry in archive.Entries)
+                                {
+                                    if (string.IsNullOrEmpty(entry.Name)) continue;
+
+                                    string rel = SyncConfigService.ExtrairCaminhoRelativoDoZip(entry.FullName);
+                                    if (string.IsNullOrEmpty(rel) || !conjunto.Contains(rel))
+                                        continue;
+
+                                    if (DeveIgnorarNaPromocaoGit(rel))
+                                        continue;
+
+                                    using (var ms = new MemoryStream())
+                                    using (var stream = entry.Open())
+                                    {
+                                        stream.CopyTo(ms);
+                                        string destino = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, rel);
+                                        GameStorageService.EscreverBytesSeguro(destino, ms.ToArray());
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    finally
+                    {
+                        if (File.Exists(zipTemp))
+                        {
+                            try { GameStorageService.ExcluirArquivoSeguro(zipTemp); } catch { }
+                        }
+                    }
+                }
+            }
+
+            await Task.Run(() =>
+            {
+                foreach (string relRem in plano.Removidos)
+                {
+                    if (DeveProtegerNoEstavel(relRem))
+                        continue;
+
+                    string caminho = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, relRem);
+                    if (File.Exists(caminho))
+                    {
+                        GameStorageService.ExcluirArquivoSeguro(caminho);
+                        aoLog?.Invoke("DEL", "Removido do EstÃ¡vel: " + relRem);
+                    }
+                }
+
+                foreach (string sub in Directory.GetDirectories(plano.PastaRepoEstavel))
+                {
+                    string nomeSub = Path.GetFileName(sub);
+                    if (nomeSub.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                        nomeSub.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    GameStorageService.LimparPastasVazias(sub);
+                    GameStorageService.RemoverPastaSeVazia(sub);
+                }
+            });
+        }
+
+        public static string ObterStatusCurtoGit(string pastaRepo)
+        {
+            var res = ExecutarGit(pastaRepo, "status --porcelain");
+            return res.Sucesso ? res.StdOut.Trim() : "";
+        }
+
+        public static ResultadoComandoGit ReverterAlteracoesLocais(string pastaRepoEstavel)
+        {
+            var resCheckout = ExecutarGit(pastaRepoEstavel, "checkout -- .");
+            if (!resCheckout.Sucesso)
+                return resCheckout;
+
+            return ExecutarGit(pastaRepoEstavel, "clean -fd -e Instalador/ -e *.exe -e PRIVACIDADE.md");
+        }
+
+        public static ResultadoComandoGit TentarPullSeLimpo(string pastaRepoEstavel, Action<string, string> aoLog)
+        {
+            var status = ExecutarGit(pastaRepoEstavel, "status --porcelain");
+            if (!status.Sucesso)
+                return status;
+
+            if (!string.IsNullOrWhiteSpace(status.StdOut))
+            {
+                aoLog?.Invoke("AVISO", "repo_mods_git possui alteraÃ§Ãµes locais nÃ£o commitadas; pulando sincronizaÃ§Ã£o automÃ¡tica antes do diff.");
+                return new ResultadoComandoGit { ExitCode = 0, StdOut = "Working tree com alteraÃ§Ãµes locais." };
+            }
+
+            string branch = AppConfig.GitHubBranch;
+            aoLog?.Invoke("GIT", "Consultando origin/" + branch + " no repositÃ³rio EstÃ¡vel (git fetch)...");
+            var fetchRes = ExecutarGit(pastaRepoEstavel, "fetch origin " + branch);
+            if (!fetchRes.Sucesso)
+                return fetchRes;
+
+            var headRes = ExecutarGit(pastaRepoEstavel, "rev-parse HEAD");
+            var remoteRes = ExecutarGit(pastaRepoEstavel, "rev-parse FETCH_HEAD");
+            if (headRes.Sucesso && remoteRes.Sucesso)
+            {
+                string headSha = headRes.StdOut.Trim();
+                string fetchSha = remoteRes.StdOut.Trim();
+
+                if (string.Equals(headSha, fetchSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    aoLog?.Invoke("GIT", "repo_mods_git jÃ¡ estÃ¡ sincronizado com origin/" + branch + ".");
+                    return new ResultadoComandoGit { ExitCode = 0, StdOut = "Already up to date." };
+                }
+
+                // Se FETCH_HEAD jÃ¡ Ã© ancestral de HEAD, o repo local estÃ¡ Ã  frente (commits prontos para push)
+                var localAhead = ExecutarGit(pastaRepoEstavel, "merge-base --is-ancestor FETCH_HEAD HEAD");
+                if (localAhead.Sucesso)
+                {
+                    aoLog?.Invoke("GIT", "repo_mods_git jÃ¡ contÃ©m origin/" + branch + " (commits locais Ã  frente).");
+                    return new ResultadoComandoGit { ExitCode = 0, StdOut = "Local branch ahead of origin." };
+                }
+
+                // Se HEAD Ã© ancestral de FETCH_HEAD, fast-forward limpo Ã© seguro
+                var canFf = ExecutarGit(pastaRepoEstavel, "merge-base --is-ancestor HEAD FETCH_HEAD");
+                if (canFf.Sucesso)
+                {
+                    aoLog?.Invoke("GIT", "Atualizando repo_mods_git com origin/" + branch + " (git merge --ff-only)...");
+                    return ExecutarGit(pastaRepoEstavel, "merge --ff-only FETCH_HEAD");
+                }
+
+                return new ResultadoComandoGit
+                {
+                    ExitCode = 1,
+                    StdErr = "O repositÃ³rio EstÃ¡vel local divergiu de origin/" + branch +
+                             " (hÃ¡ commits diferentes no local e no GitHub). Resolva a divergÃªncia no Git antes de promover."
+                };
+            }
+
+            aoLog?.Invoke("GIT", "Sincronizando repo_mods_git com origin/" + branch + " (git pull --ff-only)...");
+            return ExecutarGit(pastaRepoEstavel, "pull --ff-only origin " + branch);
+        }
+
+        public static ResultadoComandoGit ExecutarCommitEPush(
+            string pastaRepoEstavel,
+            PlanoPromocaoBeta plano,
+            string tituloCommit,
+            string corpoCommit,
+            Action<string, string> aoLog)
+        {
+            // 1. Stage de TODA a raiz do repositÃ³rio (incluindo .gitignore e large_files.json), exceto .exe e Instalador/
+            var addRes = ExecutarGit(pastaRepoEstavel, "add -A -- . \":(exclude)*.exe\" \":(exclude)Instalador/\"");
+            if (!addRes.Sucesso)
+                return addRes;
+
+            // Verifica se realmente hÃ¡ algo em stage para commitar
+            var diffCached = ExecutarGit(pastaRepoEstavel, "diff --cached --name-only");
+            if (!diffCached.Sucesso)
+                return diffCached;
+
+            if (string.IsNullOrWhiteSpace(diffCached.StdOut))
+            {
+                // Se nÃ£o havia nada novo em stage, verifica se hÃ¡ commits locais ainda nÃ£o enviados (ahead)
+                var aheadRes = ExecutarGit(pastaRepoEstavel, "rev-list --count origin/" + AppConfig.GitHubBranch + "..HEAD");
+                if (aheadRes.Sucesso && int.TryParse(aheadRes.StdOut.Trim(), out int ahead) && ahead > 0)
+                {
+                    aoLog?.Invoke("GIT", $"Enviando {ahead} commit(s) local(is) pendente(s) para origin/{AppConfig.GitHubBranch}...");
+                    return ExecutarGit(pastaRepoEstavel, "push origin " + AppConfig.GitHubBranch);
+                }
+
+                return new ResultadoComandoGit
+                {
+                    ExitCode = 0,
+                    StdOut = "Nenhuma alteraÃ§Ã£o pendente para commit no Git."
+                };
+            }
+
+            // 3. Commit via arquivo temporÃ¡rio UTF-8 para preservar acentos pt-BR com 100% de fidelidade
+            string msgTemp = Path.Combine(Path.GetTempPath(), "repo_git_msg_" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                string mensagemCompleta = string.IsNullOrWhiteSpace(corpoCommit)
+                    ? tituloCommit.Trim()
+                    : tituloCommit.Trim() + "\n\n" + corpoCommit.Trim();
+
+                File.WriteAllText(msgTemp, mensagemCompleta, AppConfig.Utf8SemBom);
+                aoLog?.Invoke("GIT", "Criando commit em repo_mods_git...");
+
+                var commitRes = ExecutarGit(pastaRepoEstavel, "commit -F \"" + msgTemp + "\"");
+                if (!commitRes.Sucesso)
+                    return commitRes;
+
+                if (!string.IsNullOrWhiteSpace(commitRes.StdOut))
+                    aoLog?.Invoke("GIT", commitRes.StdOut.Trim().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "Commit criado.");
+            }
+            finally
+            {
+                if (File.Exists(msgTemp))
+                {
+                    try { File.Delete(msgTemp); } catch { }
+                }
+            }
+
+            // 4. Push para origin/main
+            aoLog?.Invoke("GIT", "Enviando alteraÃ§Ãµes para GitHub (origin/" + AppConfig.GitHubBranch + ")...");
+            return ExecutarGit(pastaRepoEstavel, "push origin " + AppConfig.GitHubBranch);
+        }
+
+        public static ResultadoComandoGit ExecutarGit(string workingDir, string arguments)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "git",
+                    Arguments = arguments,
+                    WorkingDirectory = workingDir,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null)
+                    {
+                        return new ResultadoComandoGit
+                        {
+                            ExitCode = -1,
+                            StdErr = "NÃ£o foi possÃ­vel iniciar o processo git."
+                        };
+                    }
+
+                    var taskErr = Task.Run(() => proc.StandardError.ReadToEnd());
+                    string stdOut = proc.StandardOutput.ReadToEnd();
+                    if (!proc.WaitForExit(120000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        return new ResultadoComandoGit
+                        {
+                            ExitCode = -1,
+                            StdErr = "Tempo limite excedido ao executar: git " + arguments
+                        };
+                    }
+
+                    string stdErr = "";
+                    try
+                    {
+                        if (taskErr.Wait(5000))
+                            stdErr = taskErr.Result ?? "";
+                    }
+                    catch { }
+
+                    stdOut = stdOut ?? "";
+                    if (proc.ExitCode != 0 && PareceErroPermissaoGit(stdErr, stdOut))
+                    {
+                        stdErr = (stdErr + "\n\nDica: erro de permissÃ£o NTFS na pasta .git (arquivos criados anteriormente como Administrador). " +
+                                  "Execute o RepoModManager como Administrador ou garanta permissÃ£o herdÃ¡vel de Controle Total ao seu usuÃ¡rio na pasta do repositÃ³rio.").Trim();
+                    }
+
+                    return new ResultadoComandoGit
+                    {
+                        ExitCode = proc.ExitCode,
+                        StdOut = stdOut,
+                        StdErr = stdErr
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                return new ResultadoComandoGit
+                {
+                    ExitCode = -1,
+                    StdErr = ex.Message
+                };
+            }
+        }
+
+        private static bool PareceErroPermissaoGit(string stdErr, string stdOut)
+        {
+            string texto = (stdErr ?? "") + "\n" + (stdOut ?? "");
+            return texto.IndexOf("update_ref failed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("couldn't set", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("dubious ownership", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("Permission denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("Access is denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("unable to unlink", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("unable to create file", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   texto.IndexOf("could not lock", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+    }
+}
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\ResetMigrationService.cs =====
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+
+namespace RepoModManager
+{
+    internal static class ResetMigrationService
+    {
+        public static bool JaExecutouReset1(string pastaJogo)
+        {
+            if (EstadoLocalService.ObterReset1Global())
+                return true;
+
+            if (!string.IsNullOrEmpty(pastaJogo) && EstadoLocalService.Ler(pastaJogo).Reset1)
+                return true;
+
+            return false;
+        }
+
+        public static void MarcarReset1Concluido(string pastaJogo)
+        {
+            EstadoLocalService.SalvarReset1Global(true);
+
+            if (!string.IsNullOrEmpty(pastaJogo) &&
+                Directory.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx)))
+            {
+                EstadoLocalService.Atualizar(pastaJogo, e =>
+                {
+                    e.Reset1 = true;
+                    e.TemChaveReset1 = true;
+                });
+            }
+        }
+
+        // Detecta qualquer rastro do nosso modpack (Estavel, Beta, SomenteMenu ou gavetas antigas em Vanilla)
+        public static bool PossuiRastroDoNossoModpack(string pastaJogo)
+        {
+            if (string.IsNullOrEmpty(pastaJogo) || !Directory.Exists(pastaJogo))
+                return false;
+
+            if (GameStorageService.RaizTemMarcadorNosso(pastaJogo) ||
+                GameStorageService.RaizEhApenasBaseVazia(pastaJogo) ||
+                Directory.Exists(SyncConfigService.CaminhoPastaNoobSupremo(pastaJogo)))
+                return true;
+
+            string[] gavetas =
+            {
+                Path.Combine(pastaJogo, AppConfig.PastaNossoOff),
+                Path.Combine(pastaJogo, AppConfig.PastaNossoOffLegado),
+                Path.Combine(pastaJogo, AppConfig.PastaBackupEstavel),
+                Path.Combine(pastaJogo, AppConfig.PastaBackupBeta),
+                Path.Combine(pastaJogo, AppConfig.PastaDadosInternos)
+            };
+
+            foreach (string g in gavetas)
+            {
+                if (Directory.Exists(g))
+                    return true;
+            }
+
+            return false;
+        }
+
+        // Resgata o camerin.REPOLAST.cfg mais recente antes da limpeza (raiz ou qualquer gaveta)
+        public static byte[] ResgatarCamerinCfg(string pastaJogo)
+        {
+            if (string.IsNullOrEmpty(pastaJogo)) return null;
+
+            string[] bases =
+            {
+                pastaJogo,
+                Path.Combine(pastaJogo, AppConfig.PastaNossoOff),
+                Path.Combine(pastaJogo, AppConfig.PastaNossoOffLegado),
+                Path.Combine(pastaJogo, AppConfig.PastaBackupEstavel),
+                Path.Combine(pastaJogo, AppConfig.PastaBackupBeta)
+            };
+
+            string melhorCaminho = null;
+            DateTime melhorData = DateTime.MinValue;
+
+            foreach (string b in bases)
+            {
+                string cand = Path.Combine(b, AppConfig.PastaBepInEx, "config", AppConfig.ArquivoConfigPreservadaReset);
+                if (File.Exists(cand))
+                {
+                    DateTime dt = File.GetLastWriteTimeUtc(cand);
+                    if (melhorCaminho == null || dt > melhorData)
+                    {
+                        melhorCaminho = cand;
+                        melhorData = dt;
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(melhorCaminho))
+                return null;
+
+            try { return File.ReadAllBytes(melhorCaminho); }
+            catch { return null; }
+        }
+
+        // Limpa 100% dos rastros do nosso modpack (preservando _Mods_Amigo_Backup e mods pessoais na raiz)
+        public static void LimparEstruturaAntigaParaReset1(string pastaJogo, Action<string, string> aoLog)
+        {
+            GameStorageService.EncerrarProcessosAuxiliaresDoJogo(pastaJogo);
+
+            // Salva preferencia grafica antes de remover a raiz
+            GraficoService.GarantirPreferenciaGlobalInicializada(pastaJogo);
+
+            // Se a raiz tiver mods pessoais reais (que NAO sao do nosso modpack), protege em _Mods_Amigo_Backup
+            bool raizEhNossa = GameStorageService.RaizTemMarcadorNosso(pastaJogo) ||
+                               GameStorageService.RaizEhApenasBaseVazia(pastaJogo) ||
+                               Directory.Exists(SyncConfigService.CaminhoPastaNoobSupremo(pastaJogo));
+
+            if (!raizEhNossa && GameStorageService.PastaTemAlgumItemDeMod(pastaJogo))
+            {
+                GameStorageService.GuardarModsDoAmigoSeExistirem(pastaJogo, m => aoLog?.Invoke("BACKUP", m));
+            }
+            else if (GameStorageService.PastaTemAlgumItemDeMod(pastaJogo))
+            {
+                GameStorageService.RemoverArquivosDeModDaRaiz(pastaJogo);
+                aoLog?.Invoke("RESET", "Arquivos antigos do modpack removidos da raiz.");
+            }
+
+            // Remove todas as gavetas antigas do nosso modpack (mantendo _Mods_Amigo_Backup intacta!)
+            string[] pastasApagar =
+            {
+                Path.Combine(pastaJogo, AppConfig.PastaNossoOff),
+                Path.Combine(pastaJogo, AppConfig.PastaNossoOffLegado),
+                Path.Combine(pastaJogo, AppConfig.PastaBackupEstavel),
+                Path.Combine(pastaJogo, AppConfig.PastaBackupBeta),
+                Path.Combine(pastaJogo, AppConfig.PastaDadosInternos)
+            };
+
+            foreach (string p in pastasApagar)
+            {
+                if (Directory.Exists(p))
+                {
+                    GameStorageService.ExcluirDiretorioSeguro(p);
+                    aoLog?.Invoke("RESET", "Pasta antiga removida: " + Path.GetFileName(p));
+                }
+            }
+
+            string logAntigo = Path.Combine(pastaJogo, AppConfig.ArquivoLog);
+            if (File.Exists(logAntigo))
+                GameStorageService.ExcluirArquivoSeguro(logAntigo);
+        }
+    }
+}
+===== D:\Drive\Backup_PC\Games\REPO\Instalador\SyncConfigService.cs =====
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace RepoModManager
+{
+    internal sealed class DadosLogLocal
+    {
+        public string TextoDownload { get; set; } = "";
+        public string CommitSha { get; set; } = "";
+        public long CommitTimestampUtc { get; set; } = 0;
+    }
+
+    internal sealed class ResumoSyncAssinado
+    {
+        public bool Gerado { get; set; }
+        public string CaminhoArquivo { get; set; } = "";
+        public string PackHash { get; set; } = "";
+        public long PackTimestampUtc { get; set; }
+        public int QuantidadeDlls { get; set; }
+    }
+
+    internal sealed class StatusServidorAdmin
+    {
+        public bool EhPublico { get; set; }
+        public int QuantidadeArquivosOcultos { get; set; }
+    }
+
+    internal sealed class ResultadoAlternanciaServidor
+    {
+        public int ArquivosMovidos { get; set; }
+        public int ArquivosMantidos { get; set; }
+        public int ArquivosReativados { get; set; }
+        public int TotalEntradasLista { get; set; }
+    }
+
+    internal static class SyncConfigService
+    {
+        public static string CaminhoPastaNoobSupremo(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo);
+        }
+
+        public static string CaminhoManifestoLocal(string pastaJogo)
+        {
+            return Path.Combine(CaminhoPastaNoobSupremo(pastaJogo), AppConfig.ArquivoManifesto);
+        }
+
+        public static string CaminhoLogLocal(string pastaJogo)
+        {
+            return Path.Combine(CaminhoPastaNoobSupremo(pastaJogo), AppConfig.ArquivoLog);
+        }
+
+        public static string CaminhoSyncAssinado(string pastaJogo)
+        {
+            return Path.Combine(CaminhoPastaNoobSupremo(pastaJogo), AppConfig.ArquivoSyncAssinado);
+        }
+
+        public static string CaminhoSyncAssinadoLegado(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "cache", AppConfig.ArquivoSyncAssinado);
+        }
+
+        public static string CaminhoPastaAdmin(string pastaJogo)
+        {
+            return Path.Combine(CaminhoPastaNoobSupremo(pastaJogo), AppConfig.PastaAdmin);
+        }
+
+        public static string CaminhoWhitelistHost(string pastaJogo)
+        {
+            return Path.Combine(CaminhoPastaAdmin(pastaJogo), AppConfig.ArquivoWhitelistHost);
+        }
+
+        public static string CaminhoWhitelistHostLegado(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.PastaAdmin, AppConfig.ArquivoWhitelistHost);
+        }
+
+        public static string CaminhoArquivoListaPublico(string pastaJogo)
+        {
+            return Path.Combine(CaminhoPastaAdmin(pastaJogo), AppConfig.ArquivoListaPublico);
+        }
+
+        public static string CaminhoPastaCheckPublicPrivado(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.PastaAdmin, AppConfig.PastaCheckPublic, AppConfig.PastaCheckPublicPrivado);
+        }
+
+        public static string CaminhoPastaModsPrivados(string pastaJogo)
+        {
+            return Path.Combine(pastaJogo, AppConfig.PastaModsPrivados);
+        }
+
+        public static string ExtrairCaminhoRelativoDoZip(string entryFullName)
+        {
+            int primeiraBarra = entryFullName.IndexOf('/');
+            if (primeiraBarra < 0 || primeiraBarra == entryFullName.Length - 1)
+                return null;
+            return entryFullName.Substring(primeiraBarra + 1);
+        }
+
+        public static string CombinarCaminhoRelativo(string baseDir, string caminhoRelativoComBarras)
+        {
+            return GraficoService.CombinarCaminhoRelativoComModoGrafico(baseDir, caminhoRelativoComBarras);
+        }
+
+        public static bool DeveIgnorarNoModpack(string caminhoRelativo)
+        {
+            string norm = caminhoRelativo.Replace('\\', '/');
+
+            if (norm.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaInstaladorRepo + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals(AppConfig.PastaArquivosGrandesRepo, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaArquivosGrandesRepo + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.IndexOf('/') < 0 && norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals(AppConfig.PastaBepInEx + "/cache", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaBepInEx + "/cache/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals(AppConfig.PastaBepInEx + "/" + AppConfig.PastaAdmin, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaBepInEx + "/" + AppConfig.PastaAdmin + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (PackManifestService.EhArquivoGerenciadoNoobSupremo(norm))
+                return false;
+
+            if (norm.Equals(AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals(AppConfig.PastaModsPrivados, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaModsPrivados + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.StartsWith(".git", StringComparison.OrdinalIgnoreCase)) return true;
+            if (AppConfig.ArquivosIgnoradosRepo.Contains(norm)) return true;
+            if (norm.EndsWith("/" + AppConfig.ArquivoMarcadorNosso, StringComparison.OrdinalIgnoreCase)) return true;
+            if (norm.EndsWith("/" + AppConfig.ArquivoMarcadorBeta, StringComparison.OrdinalIgnoreCase)) return true;
+            if (norm.EndsWith("/" + AppConfig.ArquivoMarcadorBase, StringComparison.OrdinalIgnoreCase)) return true;
+            if (norm.Equals(AppConfig.ArquivoLog, StringComparison.OrdinalIgnoreCase)) return true;
+            if (norm.StartsWith(AppConfig.PastaDadosInternos + "/", StringComparison.OrdinalIgnoreCase)) return true;
+            if (norm.Equals(AppConfig.PastaBepInEx + "/LogOutput.log", StringComparison.OrdinalIgnoreCase) ||
+                norm.Equals(AppConfig.PastaBepInEx + "/LogSmart.log", StringComparison.OrdinalIgnoreCase) ||
+                norm.Equals(AppConfig.PastaBepInEx + "/" + AppConfig.ArquivoNoobLog, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
+
+        public static bool EhArquivoConfigBepInEx(string caminhoRelativo)
+        {
+            string norm = caminhoRelativo.Replace('\\', '/');
+            if (!norm.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return norm.StartsWith(AppConfig.PastaBepInEx + "/config/", StringComparison.OrdinalIgnoreCase) ||
+                   PackManifestService.EhArquivoGerenciadoNoobSupremo(norm);
+        }
+
+        public static bool EhItemPastaConfig(string caminhoRelativo)
+        {
+            string norm = caminhoRelativo.Replace('\\', '/');
+            return norm.StartsWith(AppConfig.PastaBepInEx + "/config/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool EhItemPastaPlugins(string caminhoRelativo)
+        {
+            string norm = caminhoRelativo.Replace('\\', '/');
+            return norm.StartsWith(AppConfig.PastaBepInEx + "/plugins/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ============================================================
+        // PASTA BepInEx\Admin E SERVIDOR PUBLICO / PRIVADO (SO ADMIN)
+        // ============================================================
+        public static void MigrarEstruturaLegadaParaNoobSupremo(string pastaJogo, Action<string, string> aoLog = null)
+        {
+            if (string.IsNullOrEmpty(pastaJogo) || !Directory.Exists(pastaJogo))
+                return;
+
+            string pastaNs = CaminhoPastaNoobSupremo(pastaJogo);
+            string pastaBep = Path.Combine(pastaJogo, AppConfig.PastaBepInEx);
+            if (!Directory.Exists(pastaBep))
+                return;
+
+            Directory.CreateDirectory(pastaNs);
+
+            // 1. _Modpack_Dados -> BepInEx\NoobSupremo
+            string dadosAntigo = Path.Combine(pastaJogo, AppConfig.PastaDadosInternos);
+            if (Directory.Exists(dadosAntigo))
+            {
+                MoverSeAusente(Path.Combine(dadosAntigo, AppConfig.ArquivoManifesto), CaminhoManifestoLocal(pastaJogo));
+                GameStorageService.LimparPastasVazias(dadosAntigo);
+                GameStorageService.RemoverPastaSeVazia(dadosAntigo);
+            }
+
+            // 2. _Modpack_Log.txt na raiz -> BepInEx\NoobSupremo\_Modpack_Log.txt
+            MoverSeAusente(Path.Combine(pastaJogo, AppConfig.ArquivoLog), CaminhoLogLocal(pastaJogo));
+
+            // 3. Marcadores em BepInEx\ -> BepInEx\NoobSupremo\
+            string[] marcadores = { AppConfig.ArquivoMarcadorNosso, AppConfig.ArquivoMarcadorBeta, AppConfig.ArquivoMarcadorBase };
+            foreach (string m in marcadores)
+                MoverSeAusente(Path.Combine(pastaBep, m), Path.Combine(pastaNs, m));
+
+            // 4. BepInEx\Admin antigo -> BepInEx\NoobSupremo\Admin (e Check Public\Privado -> REPO\_Mods_Privados)
+            string adminAntigo = Path.Combine(pastaBep, AppConfig.PastaAdmin);
+            if (Directory.Exists(adminAntigo))
+            {
+                Directory.CreateDirectory(CaminhoPastaAdmin(pastaJogo));
+                MoverSeAusente(Path.Combine(adminAntigo, AppConfig.ArquivoWhitelistHost), CaminhoWhitelistHost(pastaJogo));
+                MoverSeAusente(Path.Combine(adminAntigo, AppConfig.PastaCheckPublic, AppConfig.ArquivoListaPublico), CaminhoArquivoListaPublico(pastaJogo));
+                MigrarPrivadosLegadosSeExistirem(pastaJogo, aoLog);
+                GameStorageService.LimparPastasVazias(adminAntigo);
+                GameStorageService.RemoverPastaSeVazia(adminAntigo);
+            }
+
+            EstadoLocalService.MigrarSeNecessario(pastaJogo, aoLog);
+        }
+
+        private static void MoverSeAusente(string origem, string destino)
+        {
+            if (!File.Exists(origem)) return;
+            if (!File.Exists(destino))
+                GameStorageService.MoverArquivoSeguro(origem, destino);
+            else
+                GameStorageService.ExcluirArquivoSeguro(origem);
+        }
+
+        // Espelho temporÃ¡rio apenas do net_sync.dat caso o CheckLib ainda leia em BepInEx\cache
+        // (ModsPermitidos.cfg jÃ¡ fica exclusivamente em BepInEx\NoobSupremo\Admin)
+        public static void EspelharArquivosParaCheckLibLegado(string pastaJogo)
+        {
+            try
+            {
+                string legado = CaminhoSyncAssinadoLegado(pastaJogo);
+                if (File.Exists(legado))
+                    GameStorageService.ExcluirArquivoSeguro(legado);
+            }
+            catch { }
+        }
+
+        public static void GarantirEstruturaAdmin(string pastaJogo, Action<string, string> aoLog = null)
+        {
+            if (string.IsNullOrEmpty(pastaJogo))
+                return;
+
+            string pastaAdmin = CaminhoPastaAdmin(pastaJogo);
+            Directory.CreateDirectory(pastaAdmin);
+
+            // Move eventual ModsPermitidos.cfg antigo de BepInEx\Admin para BepInEx\NoobSupremo\Admin e remove a cÃ³pia antiga
+            string whitelistNova = CaminhoWhitelistHost(pastaJogo);
+            string whitelistLegada = CaminhoWhitelistHostLegado(pastaJogo);
+            if (File.Exists(whitelistLegada))
+            {
+                try
+                {
+                    if (!File.Exists(whitelistNova))
+                    {
+                        GameStorageService.MoverArquivoSeguro(whitelistLegada, whitelistNova);
+                        aoLog?.Invoke("ADM", AppConfig.ArquivoWhitelistHost + " movido de BepInEx\\Admin para BepInEx\\NoobSupremo\\Admin.");
+                    }
+                    else
+                    {
+                        GameStorageService.ExcluirArquivoSeguro(whitelistLegada);
+                    }
+
+                    string pastaAdminLegada = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, AppConfig.PastaAdmin);
+                    GameStorageService.LimparPastasVazias(pastaAdminLegada);
+                    GameStorageService.RemoverPastaSeVazia(pastaAdminLegada);
+                }
+                catch { }
+            }
+
+            GarantirArquivoWhitelistHost(pastaJogo);
+            GarantirArquivoListaPublico(pastaJogo);
+            EspelharArquivosParaCheckLibLegado(pastaJogo);
+        }
+
+        public static string GarantirArquivoWhitelistHost(string pastaJogo)
+        {
+            string caminho = CaminhoWhitelistHost(pastaJogo);
+            string dir = Path.GetDirectoryName(caminho);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            if (!File.Exists(caminho))
+            {
+                File.WriteAllLines(caminho, new[]
+                {
+                    "# Whitelist secreta do Host (lida somente pelo CheckLib no seu PC)",
+                    "# Um mod permitido por linha: nome da .dll, nome sem .dll, subpasta, GUID ou Nome do plugin",
+                    "# Linhas iniciadas com # ou ; sÃ£o ignoradas",
+                    "# Exemplos:",
+                    "# MeuModVisual.dll",
+                    "# com.autor.modclient"
+                }, AppConfig.Utf8SemBom);
+            }
+
+            return caminho;
+        }
+
+        public static string GarantirArquivoListaPublico(string pastaJogo)
+        {
+            string caminho = CaminhoArquivoListaPublico(pastaJogo);
+            string dir = Path.GetDirectoryName(caminho);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            if (!File.Exists(caminho))
+            {
+                File.WriteAllLines(caminho, new[]
+                {
+                    "# Lista de mods/pastas CONFIRMADOS para o Modo PÃºblico (client-side / host-only)",
+                    "# Tudo que NÃƒO estiver listado aqui serÃ¡ movido para a pasta '" + AppConfig.PastaModsPrivados + "' na raiz do jogo.",
+                    "# Ao voltar para EstÃ¡vel ou Beta, todos os mods de '" + AppConfig.PastaModsPrivados + "' voltam para BepInEx\\plugins.",
+                    "# Um item por linha (linhas iniciadas com # ou ; sÃ£o ignoradas):",
+                    "# - Nome do arquivo (ex.: REPOConfig.dll) -> mantÃ©m aquele arquivo em BepInEx\\plugins",
+                    "# - Nome sem extensÃ£o ou nome de pasta (ex.: REPOConfig ou MoreHead) -> mantÃ©m a DLL/pasta inteira",
+                    "# - Caminho relativo dentro de plugins (ex.: MoreHead\\MoreHead.dll) -> mantÃ©m o item/pasta especÃ­fica",
+                    "# Exemplos:",
+                    "# REPOConfig.dll",
+                    "# MenuLib.dll",
+                    "# MoreHead"
+                }, AppConfig.Utf8SemBom);
+            }
+
+            return caminho;
+        }
+
+        public static StatusServidorAdmin ObterStatusServidorAdmin(string pastaJogo)
+        {
+            var status = new StatusServidorAdmin();
+            if (string.IsNullOrEmpty(pastaJogo))
+                return status;
+
+            int qtd = 0;
+            string pastaPrivadosRaiz = CaminhoPastaModsPrivados(pastaJogo);
+            if (Directory.Exists(pastaPrivadosRaiz))
+            {
+                try { qtd += Directory.GetFiles(pastaPrivadosRaiz, "*.*", SearchOption.AllDirectories).Length; } catch { }
+            }
+
+            string pastaLegada = CaminhoPastaCheckPublicPrivado(pastaJogo);
+            if (Directory.Exists(pastaLegada))
+            {
+                try { qtd += Directory.GetFiles(pastaLegada, "*.*", SearchOption.AllDirectories).Length; } catch { }
+            }
+
+            status.QuantidadeArquivosOcultos = qtd;
+            // Se o estado.txt disser Publico mas a pasta estiver vazia (ou vice-versa), prevalece a realidade do disco
+            status.EhPublico = qtd > 0;
+            return status;
+        }
+
+        public static List<string> LerEntradasListaPublico(string pastaJogo)
+        {
+            var entradas = new List<string>();
+            string arquivoLista = CaminhoArquivoListaPublico(pastaJogo);
+            if (!File.Exists(arquivoLista))
+                return entradas;
+
+            foreach (string raw in File.ReadAllLines(arquivoLista, Encoding.UTF8))
+            {
+                string linha = LimparBom(raw).Trim().Trim('"');
+                if (string.IsNullOrEmpty(linha) || linha.StartsWith("#") || linha.StartsWith(";"))
+                    continue;
+
+                string norm = linha.Replace('/', Path.DirectorySeparatorChar).Trim(Path.DirectorySeparatorChar);
+                if (!string.IsNullOrEmpty(norm))
+                    entradas.Add(norm);
+            }
+
+            return entradas;
+        }
+
+        public static bool ArquivoConfirmadoParaPublico(string caminhoRelativoDentroPlugins, List<string> entradasConfirmadas)
+        {
+            if (string.IsNullOrEmpty(caminhoRelativoDentroPlugins) || entradasConfirmadas == null || entradasConfirmadas.Count == 0)
+                return false;
+
+            string rel = caminhoRelativoDentroPlugins.Replace('/', Path.DirectorySeparatorChar).Trim(Path.DirectorySeparatorChar);
+            string nomeArquivo = Path.GetFileName(rel);
+            string[] segmentos = rel.Split(Path.DirectorySeparatorChar);
+
+            foreach (string entrada in entradasConfirmadas)
+            {
+                // 1. Caminho relativo explÃ­cito (ex.: MoreHead\MoreHead.dll ou assets\minecart)
+                if (entrada.IndexOf(Path.DirectorySeparatorChar) >= 0)
+                {
+                    if (string.Equals(rel, entrada, StringComparison.OrdinalIgnoreCase) ||
+                        rel.StartsWith(entrada + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                    continue;
+                }
+
+                // 2. Pasta em qualquer nÃ­vel (cobre "grafico", "MoreHead" e pastas Thunderstore com ponto no nome)
+                for (int i = 0; i < segmentos.Length - 1; i++)
+                {
+                    if (string.Equals(segmentos[i], entrada, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                // 3. Arquivo especÃ­fico (somente quando a entrada informa extensÃ£o, ex.: REPOConfig.dll ou mod.repobundle)
+                if (entrada.IndexOf('.') >= 0 &&
+                    string.Equals(nomeArquivo, entrada, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static void MigrarPrivadosLegadosSeExistirem(string pastaJogo, Action<string, string> aoLog)
+        {
+            string pastaLegada = CaminhoPastaCheckPublicPrivado(pastaJogo);
+            if (!Directory.Exists(pastaLegada))
+                return;
+
+            string pastaPrivados = CaminhoPastaModsPrivados(pastaJogo);
+            string[] arquivos = Directory.GetFiles(pastaLegada, "*.*", SearchOption.AllDirectories);
+            if (arquivos.Length > 0)
+            {
+                Directory.CreateDirectory(pastaPrivados);
+                foreach (string arq in arquivos)
+                {
+                    string rel = GameStorageService.ObterCaminhoRelativo(pastaLegada, arq);
+                    GameStorageService.MoverArquivoSeguro(arq, Path.Combine(pastaPrivados, rel));
+                }
+                aoLog?.Invoke("ADM", $"{arquivos.Length} arquivo(s) migrado(s) de Check Public\\Privado para {AppConfig.PastaModsPrivados}.");
+            }
+
+            GameStorageService.LimparPastasVazias(pastaLegada);
+            GameStorageService.RemoverPastaSeVazia(pastaLegada);
+        }
+
+        // Modo PÃºblico (ADM): delega para PublicoAdminService (plugins + patchers + recursos)
+        public static ResultadoAlternanciaServidor DesabilitarModsPrivadosAdmin(string pastaJogo, Action<string, string> aoLog)
+            => PublicoAdminService.AplicarModoPublico(pastaJogo, aoLog);
+
+        // Devolve TODOS os mods privados de REPO\_Mods_Privados (plugins/patchers/recursos e legado)
+        public static ResultadoAlternanciaServidor RestaurarModsPrivadosAdmin(string pastaJogo, Action<string, string> aoLog)
+            => PublicoAdminService.RestaurarModoCompleto(pastaJogo, aoLog);
+
+        public static bool EhItemPastaPatchers(string caminhoRelativo)
+        {
+            string norm = caminhoRelativo.Replace('\\', '/');
+            return norm.StartsWith(AppConfig.PastaBepInEx + "/patchers/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Resolve o caminho local de um arquivo oficial no Modo ADM
+        // (se for um plugin/patcher temporariamente movido para REPO\_Mods_Privados, aponta para lÃ¡)
+        public static string ResolverCaminhoAdminNoDisco(string pastaJogo, string caminhoRelativo, out bool estaEmPrivado)
+        {
+            estaEmPrivado = false;
+            string normal = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
+            if (File.Exists(normal))
+                return normal;
+
+            string norm = caminhoRelativo.Replace('\\', '/');
+            string pastaPriv = CaminhoPastaModsPrivados(pastaJogo);
+
+            if (EhItemPastaPlugins(norm))
+            {
+                string rel = norm.Substring((AppConfig.PastaBepInEx + "/plugins/").Length);
+                string[] cands =
+                {
+                    CombinarCaminhoRelativo(Path.Combine(pastaPriv, "plugins"), rel),
+                    CombinarCaminhoRelativo(pastaPriv, rel),
+                    CombinarCaminhoRelativo(CaminhoPastaCheckPublicPrivado(pastaJogo), rel)
+                };
+                foreach (string c in cands)
+                {
+                    if (File.Exists(c)) { estaEmPrivado = true; return c; }
+                }
+            }
+            else if (EhItemPastaPatchers(norm))
+            {
+                string rel = norm.Substring((AppConfig.PastaBepInEx + "/patchers/").Length);
+                string cand = CombinarCaminhoRelativo(Path.Combine(pastaPriv, "patchers"), rel);
+                if (File.Exists(cand)) { estaEmPrivado = true; return cand; }
+            }
+
+            return normal;
+        }
+
+        // Aplica um arquivo baixado no Modo ADM:
+        // - Itens em BepInEx/config respeitam net_rules.dat:
+        //   * Arquivo inteiro Admin -> ignora (nem o Git muda, salvo se forcarSobrescreverAdmin == true)
+        //   * Chaves individuais Admin -> aplica do Git preservando apenas as chaves Admin do disco
+        //   * Neutro ou Imutavel -> sobrescreve direto com o valor do Git
+        // - Plugins/assets/patchers sÃ£o atualizados no destino ativo (inclusive se estiverem em Privado)
+        public static bool AplicarArquivoNoModoAdmin(
+            string pastaJogo,
+            string caminhoRelativo,
+            byte[] bytesRemotos,
+            List<RegraTravaConfig> regrasTrava,
+            out bool configNovaAdicionada,
+            bool forcarSobrescreverAdmin = false)
+        {
+            configNovaAdicionada = false;
+
+            if (EhItemPastaConfig(caminhoRelativo))
+            {
+                string destinoCfg = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
+                if (!File.Exists(destinoCfg))
+                {
+                    GameStorageService.EscreverBytesSeguro(destinoCfg, bytesRemotos);
+                    configNovaAdicionada = true;
+                    return true;
+                }
+
+                if (forcarSobrescreverAdmin)
+                {
+                    GameStorageService.EscreverBytesSeguro(destinoCfg, bytesRemotos);
+                    return true;
+                }
+
+                // Arquivo inteiro marcado como Admin -> nem o Git altera
+                if (ConfigLocksAdminService.ArquivoInteiroProtegidoAdmin(caminhoRelativo, regrasTrava))
+                    return false;
+
+                // Chaves individuais marcadas como Admin -> atualiza o resto pelo Git e preserva so as chaves Admin
+                var chavesAdmin = ConfigLocksAdminService.ObterChavesAdminDoArquivo(caminhoRelativo, regrasTrava);
+                if (chavesAdmin.Count > 0 && EhArquivoConfigBepInEx(caminhoRelativo))
+                {
+                    string txtLocal = File.ReadAllText(destinoCfg, Encoding.UTF8);
+                    string txtRemoto = Encoding.UTF8.GetString(bytesRemotos);
+                    string resultado = ConfigLocksAdminService.AplicarGitPreservandoChavesAdmin(
+                        txtLocal, txtRemoto, chavesAdmin, out _);
+                    GameStorageService.EscreverTextoSeguro(destinoCfg, resultado);
+                    return true;
+                }
+
+                // Neutro ou Imutavel -> Git sobrescreve direto
+                GameStorageService.EscreverBytesSeguro(destinoCfg, bytesRemotos);
+                return true;
+            }
+
+            string destinoFinal = ResolverCaminhoAdminNoDisco(pastaJogo, caminhoRelativo, out bool estavaEmPrivado);
+
+            if (!estavaEmPrivado && !File.Exists(destinoFinal) && ObterStatusServidorAdmin(pastaJogo).EhPublico)
+            {
+                string norm = caminhoRelativo.Replace('\\', '/');
+                if (EhItemPastaPlugins(norm))
+                {
+                    string relDentroPlugins = norm.Substring((AppConfig.PastaBepInEx + "/plugins/").Length);
+                    var secoes = PublicoAdminService.LerSecoes(pastaJogo);
+                    if (!ArquivoConfirmadoParaPublico(relDentroPlugins, secoes.Plugins))
+                        destinoFinal = Path.Combine(CaminhoPastaModsPrivados(pastaJogo), "plugins", relDentroPlugins.Replace('/', Path.DirectorySeparatorChar));
+                }
+                else if (EhItemPastaPatchers(norm))
+                {
+                    string relDentroPatchers = norm.Substring((AppConfig.PastaBepInEx + "/patchers/").Length);
+                    var secoes = PublicoAdminService.LerSecoes(pastaJogo);
+                    if (!ArquivoConfirmadoParaPublico(relDentroPatchers, secoes.Patchers))
+                        destinoFinal = Path.Combine(CaminhoPastaModsPrivados(pastaJogo), "patchers", relDentroPatchers.Replace('/', Path.DirectorySeparatorChar));
+                }
+            }
+
+            GameStorageService.EscreverBytesSeguro(destinoFinal, bytesRemotos);
+            return true;
+        }
+
+        public static void RemoverArquivoObsoletoAdmin(string pastaJogo, string caminhoRelativo, Action<string, string> aoLogRemocao)
+        {
+            // No Modo ADM, itens da pasta config NUNCA sÃ£o removidos por updates
+            if (EhItemPastaConfig(caminhoRelativo))
+                return;
+
+            string caminhoDisco = ResolverCaminhoAdminNoDisco(pastaJogo, caminhoRelativo, out bool estavaEmPrivado);
+            if (File.Exists(caminhoDisco))
+            {
+                GameStorageService.ExcluirArquivoSeguro(caminhoDisco);
+                string sufixo = estavaEmPrivado ? " (em " + AppConfig.PastaModsPrivados + ")" : "";
+                aoLogRemocao?.Invoke("DEL", "Removido conforme repositÃ³rio: " + caminhoRelativo + sufixo);
+            }
+        }
+
+        public static bool NetSyncJaEstaNoCommit(string pastaJogo, string commitSha)
+        {
+            if (string.IsNullOrEmpty(pastaJogo) || string.IsNullOrEmpty(commitSha))
+                return false;
+
+            string caminho = CaminhoSyncAssinado(pastaJogo);
+            if (!File.Exists(caminho))
+                return false;
+
+            try
+            {
+                string repoEsperado = GameStorageService.CanalAtualEhBeta(pastaJogo)
+                    ? AppConfig.GitHubRepoBeta
+                    : AppConfig.GitHubRepo;
+
+                bool commitBate = false;
+                bool repoBate = false;
+                bool temAssinatura = false;
+
+                foreach (string linha in File.ReadAllLines(caminho, Encoding.UTF8))
+                {
+                    if (linha.StartsWith("Repo=", StringComparison.Ordinal))
+                    {
+                        string salvoRepo = linha.Substring("Repo=".Length).Trim();
+                        repoBate = string.Equals(salvoRepo, repoEsperado, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (linha.StartsWith("CommitSha=", StringComparison.Ordinal))
+                    {
+                        string salvo = linha.Substring("CommitSha=".Length).Trim();
+                        commitBate = string.Equals(salvo, commitSha, StringComparison.OrdinalIgnoreCase);
+                    }
+                    else if (linha.StartsWith("Sig=", StringComparison.Ordinal) && linha.Length > 10)
+                    {
+                        temAssinatura = true;
+                    }
+                }
+
+                return commitBate && repoBate && temAssinatura;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+    public static bool ArquivosOficiaisBatemComDiscoAdmin(string pastaJogo, Dictionary<string, string> arquivosRemotos)
+    {
+        if (string.IsNullOrEmpty(pastaJogo) || arquivosRemotos == null || arquivosRemotos.Count == 0)
+            return false;
+
+        int verificados = 0;
+        foreach (var par in arquivosRemotos)
+        {
+            // Pasta config tem prioridade do Admin, entao nao bloqueia o auto-carimbo
+            if (EhItemPastaConfig(par.Key))
+                continue;
+
+            verificados++;
+            string caminhoDisco = ResolverCaminhoAdminNoDisco(pastaJogo, par.Key, out _);
+            if (!File.Exists(caminhoDisco))
+                return false;
+
+            string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
+            if (!string.Equals(shaDisco, par.Value, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        return verificados > 0;
+    }
+
+        // ============================================================
+        // LOG LOCAL E MANIFESTO
+        // ============================================================
+        public static string ResolverPastaBaseDadosLocal(string pastaJogo)
+        {
+            if (string.IsNullOrEmpty(pastaJogo)) return pastaJogo;
+
+            if (File.Exists(CaminhoManifestoLocal(pastaJogo)) || File.Exists(CaminhoLogLocal(pastaJogo)))
+                return pastaJogo;
 
             string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
             if (!GameStorageService.RaizTemNossoModpackIntegro(pastaJogo) &&
@@ -175,319 +2498,3 @@
             if (raizAtiva)
                 pastaBase = pastaJogo;
             else if (GameStorageService.GavetaTemNossoModpack(gavetaOff))
-                pastaBase = gavetaOff;
-            else
-                return -1;
-
-            int divergencias = 0;
-            List<RegraTravaConfig> regrasTrava = modoAdmin
-                ? ConfigLocksAdminService.CarregarRegras(pastaBase, fallbackGlobalAdmin: true)
-                : null;
-
-            foreach (var par in arquivosAlvo)
-            {
-                string rel = par.Key;
-                string shaAlvo = par.Value;
-
-                if (EhItemPastaConfig(rel))
-                {
-                    string caminhoCfg = CombinarCaminhoRelativo(pastaBase, rel);
-                    if (!File.Exists(caminhoCfg))
-                    {
-                        divergencias++;
-                        continue;
-                    }
-
-                    if (modoAdmin)
-                    {
-                        // Arquivo inteiro Admin: Git nunca mexe e nunca acusa divergencia
-                        if (ConfigLocksAdminService.ArquivoInteiroProtegidoAdmin(rel, regrasTrava))
-                            continue;
-
-                        bool gitMudou = manifestoLocal == null ||
-                                        !manifestoLocal.TryGetValue(rel, out string shaMan) ||
-                                        !string.Equals(shaMan, shaAlvo, StringComparison.OrdinalIgnoreCase);
-
-                        bool temChaveAdmin = ConfigLocksAdminService.ObterChavesAdminDoArquivo(rel, regrasTrava).Count > 0;
-                        if (temChaveAdmin)
-                        {
-                            // Evita loop infinito: so conta divergencia se o Git publicou um commit novo nesse arquivo
-                            if (gitMudou) divergencias++;
-                            continue;
-                        }
-
-                        // Imutavel: so conta divergencia se o Git publicou um commit diferente do manifestoLocal
-                        // (o NoobCheck ja protege a chave em memoria no jogo, evitando falso positivo quando o jogo regrava o .cfg)
-                        if (ConfigLocksAdminService.ArquivoTemAlgumaRegraImutavel(rel, regrasTrava))
-                        {
-                            if (gitMudou) divergencias++;
-                            continue;
-                        }
-
-                        // 100% Neutro no Admin: so conta se o Git mudou o arquivo
-                        if (gitMudou) divergencias++;
-                        continue;
-                    }
-
-                    // Jogador comum: Git pode atualizar tudo (Neutro, Imutavel e Admin) sempre que o Git mudar
-                    if (manifestoLocal == null ||
-                        !manifestoLocal.TryGetValue(rel, out string shaLocal) ||
-                        !string.Equals(shaLocal, shaAlvo, StringComparison.OrdinalIgnoreCase))
-                    {
-                        divergencias++;
-                    }
-                    continue;
-                }
-
-                string caminhoDisco = modoAdmin
-                    ? ResolverCaminhoAdminNoDisco(pastaBase, rel, out _)
-                    : CombinarCaminhoRelativo(pastaBase, rel);
-
-                if (!File.Exists(caminhoDisco))
-                {
-                    divergencias++;
-                    continue;
-                }
-
-                string shaDisco = GameStorageService.CalcularGitBlobSha1(caminhoDisco);
-                if (!string.Equals(shaDisco, shaAlvo, StringComparison.OrdinalIgnoreCase))
-                    divergencias++;
-            }
-
-            if (manifestoLocal != null)
-            {
-                foreach (var par in manifestoLocal)
-                {
-                    if (arquivosAlvo.ContainsKey(par.Key))
-                        continue;
-
-                    if (modoAdmin && EhItemPastaConfig(par.Key))
-                        continue;
-
-                    string caminhoObsoleto = modoAdmin
-                        ? ResolverCaminhoAdminNoDisco(pastaBase, par.Key, out _)
-                        : CombinarCaminhoRelativo(pastaBase, par.Key);
-
-                    if (File.Exists(caminhoObsoleto))
-                        divergencias++;
-                }
-            }
-
-            return divergencias;
-        }
-
-        // ============================================================
-        // CONTRATO ASSINADO PARA O CHECKLIB (BepInEx\cache\net_sync.dat)
-        // ============================================================
-        public static void GarantirArquivoSyncAtualizado(string pastaJogo, InfoCommitRemoto ultimoCommitRemoto)
-        {
-            if (string.IsNullOrEmpty(pastaJogo) || !GameStorageService.RaizTemNossoModpackIntegro(pastaJogo))
-                return;
-
-            var manifesto = LerManifestoLocal(pastaJogo);
-            if (manifesto.Count == 0)
-                return;
-
-            var logLocal = LerLogLocal(pastaJogo);
-            string commitSha = logLocal.CommitSha;
-            long timestampUtc = logLocal.CommitTimestampUtc;
-
-            if (timestampUtc <= 0 &&
-                ultimoCommitRemoto != null &&
-                ultimoCommitRemoto.Sucesso &&
-                string.Equals(commitSha, ultimoCommitRemoto.CommitSha, StringComparison.OrdinalIgnoreCase))
-            {
-                timestampUtc = ultimoCommitRemoto.DataLocal.ToUniversalTime().ToUnixTimeSeconds();
-                SalvarMarcadorELog(pastaJogo, ultimoCommitRemoto);
-            }
-
-            if (string.IsNullOrEmpty(commitSha))
-                commitSha = "local";
-
-            GerarArquivoSyncAssinado(pastaJogo, commitSha, timestampUtc, manifesto);
-        }
-
-        public static ResumoSyncAssinado GerarArquivoSyncAssinado(
-            string pastaJogo,
-            string commitSha,
-            long timestampUtc,
-            Dictionary<string, string> manifesto)
-        {
-            var resumo = new ResumoSyncAssinado();
-            if (string.IsNullOrEmpty(pastaJogo) || manifesto == null || manifesto.Count == 0)
-                return resumo;
-
-            var entradasOrdenadas = manifesto
-                .Select(kv => new KeyValuePair<string, string>(
-                    kv.Key.Replace('\\', '/').Trim(),
-                    kv.Value.Trim().ToLowerInvariant()))
-                .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            var sbHash = new StringBuilder();
-            foreach (var par in entradasOrdenadas)
-            {
-                sbHash.Append(par.Value);
-                sbHash.Append('|');
-                sbHash.Append(par.Key.ToLowerInvariant());
-                sbHash.Append('\n');
-            }
-
-            string packHash;
-            using (var sha256 = SHA256.Create())
-            {
-                byte[] hashBytes = sha256.ComputeHash(AppConfig.Utf8SemBom.GetBytes(sbHash.ToString()));
-                packHash = BitConverter.ToString(hashBytes, 0, 8).Replace("-", "").ToLowerInvariant();
-            }
-
-            string repoAtivo = GameStorageService.CanalAtualEhBeta(pastaJogo)
-                ? AppConfig.GitHubRepoBeta
-                : AppConfig.GitHubRepo;
-
-            var linhasPayload = new List<string>
-            {
-                "Format=1",
-                "Repo=" + repoAtivo,
-                "PackHash=" + packHash,
-                "PackTimestampUtc=" + timestampUtc.ToString(CultureInfo.InvariantCulture),
-                "CommitSha=" + (commitSha ?? "")
-            };
-
-            string prefixoGrafico = AppConfig.PastaBepInEx + "/" + GraficoService.PastaGrafico + "/";
-            int qtdDlls = 0;
-            foreach (var par in entradasOrdenadas)
-            {
-                if (par.Key.StartsWith(AppConfig.PastaBepInEx + "/plugins/", StringComparison.OrdinalIgnoreCase) &&
-                    par.Key.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-                {
-                    linhasPayload.Add("Dll=" + par.Value + "|" + par.Key);
-                    qtdDlls++;
-                }
-                else if (par.Key.StartsWith(prefixoGrafico, StringComparison.OrdinalIgnoreCase) &&
-                         par.Key.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-                {
-                    string restoGrafico = par.Key.Substring(prefixoGrafico.Length);
-                    foreach (string perfil in GraficoService.Perfis)
-                    {
-                        if (restoGrafico.StartsWith(perfil + "/", StringComparison.OrdinalIgnoreCase))
-                        {
-                            string dentroDoPerfil = restoGrafico.Substring(perfil.Length + 1);
-                            linhasPayload.Add("OptionalDll=" + par.Value + "|" + AppConfig.PastaBepInEx + "/plugins/" + GraficoService.PastaGrafico + "/" + dentroDoPerfil);
-                            break;
-                        }
-                    }
-                }
-            }
-
-            string payload = string.Join("\n", linhasPayload);
-            string assinatura = CalcularHmacSha256Hex(payload, AppConfig.ChaveAssinaturaSync);
-
-            string caminhoDestino = CaminhoSyncAssinado(pastaJogo);
-            string dir = Path.GetDirectoryName(caminhoDestino);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
-
-            GameStorageService.EscreverTextoSeguro(caminhoDestino, payload + "\nSig=" + assinatura + "\n");
-            EspelharArquivosParaCheckLibLegado(pastaJogo);
-
-            string commitCurto = !string.IsNullOrEmpty(commitSha) && commitSha.Length >= 7
-                ? commitSha.Substring(0, 7)
-                : (commitSha ?? "local");
-            string dataTag = timestampUtc > 0
-                ? DateTimeOffset.FromUnixTimeSeconds(timestampUtc).ToLocalTime().ToString("yyyy.MM.dd-HHmm", CultureInfo.InvariantCulture)
-                : "local";
-
-            EstadoLocalService.Atualizar(pastaJogo, e =>
-            {
-                e.PackVersao = $"{dataTag} ({commitCurto})";
-                e.PackHash = packHash;
-            });
-
-            resumo.Gerado = true;
-            resumo.CaminhoArquivo = caminhoDestino;
-            resumo.PackHash = packHash;
-            resumo.PackTimestampUtc = timestampUtc;
-            resumo.QuantidadeDlls = qtdDlls;
-            return resumo;
-        }
-
-        private static string CalcularHmacSha256Hex(string texto, string chave)
-        {
-            byte[] keyBytes = AppConfig.Utf8SemBom.GetBytes(chave);
-            byte[] dataBytes = AppConfig.Utf8SemBom.GetBytes(texto);
-
-            using (var hmac = new HMACSHA256(keyBytes))
-            {
-                byte[] hash = hmac.ComputeHash(dataBytes);
-                var sb = new StringBuilder(hash.Length * 2);
-                foreach (byte b in hash)
-                    sb.Append(b.ToString("x2"));
-                return sb.ToString();
-            }
-        }
-
-        public static void AplicarArquivoBaixado(string pastaJogo, string caminhoRelativo, byte[] bytesRemotos)
-        {
-            string destinoFinal = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
-            GameStorageService.EscreverBytesSeguro(destinoFinal, bytesRemotos);
-        }
-
-        // Aplica um arquivo baixado para o usuÃ¡rio comum respeitando net_rules.dat:
-        // - Arquivos novos: grava direto do Git.
-        // - Assinatura HMAC invÃ¡lida/ausente: fallback seguro (sobrescreve do Git).
-        // - Arquivo inteiro ImutÃ¡vel ou Admin: Git sobrescreve direto silenciosamente.
-        // - Chaves individuais ImutÃ¡vel/Admin: aplica essas chaves do Git e preserva as Neutras do jogador.
-        // - 100% Neutro: mantÃ©m o arquivo local intacto (preferÃªncias do jogador preservadas).
-        public static void AplicarArquivoUsuarioComum(
-            string pastaJogo,
-            string caminhoRelativo,
-            byte[] bytesRemotos,
-            List<RegraTravaConfig> regrasValidas,
-            bool assinaturaValida)
-        {
-            string destinoFinal = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
-
-            if (!EhItemPastaConfig(caminhoRelativo) || !File.Exists(destinoFinal) || !assinaturaValida || !EhArquivoConfigBepInEx(caminhoRelativo))
-            {
-                GameStorageService.EscreverBytesSeguro(destinoFinal, bytesRemotos);
-                return;
-            }
-
-            if (ConfigLocksAdminService.ArquivoInteiroTravadoParaUsuario(caminhoRelativo, regrasValidas))
-            {
-                GameStorageService.EscreverBytesSeguro(destinoFinal, bytesRemotos);
-                return;
-            }
-
-            var chavesTravadas = ConfigLocksAdminService.ObterChavesTravadasDoArquivo(caminhoRelativo, regrasValidas);
-            if (chavesTravadas.Count > 0)
-            {
-                string txtLocal = File.ReadAllText(destinoFinal, Encoding.UTF8);
-                string txtRemoto = Encoding.UTF8.GetString(bytesRemotos);
-                string resultado = ConfigLocksAdminService.AplicarChavesTravadasPreservandoNeutras(
-                    txtLocal, txtRemoto, chavesTravadas, out _);
-                GameStorageService.EscreverTextoSeguro(destinoFinal, resultado);
-                return;
-            }
-
-            // 100% Neutro e jÃ¡ existe no PC do jogador -> preserva as escolhas pessoais do jogador
-        }
-
-        private static string LimparBom(string texto)
-        {
-            if (!string.IsNullOrEmpty(texto) && texto[0] == '\uFEFF')
-                return texto.Substring(1);
-            return texto ?? "";
-        }
-
-        public static void RemoverArquivoObsoleto(string pastaJogo, string caminhoRelativo, Action<string, string> aoLogRemocao)
-        {
-            string caminhoDisco = CombinarCaminhoRelativo(pastaJogo, caminhoRelativo);
-            if (File.Exists(caminhoDisco))
-            {
-                GameStorageService.ExcluirArquivoSeguro(caminhoDisco);
-                aoLogRemocao?.Invoke("DEL", "Removido conforme repositÃ³rio: " + caminhoRelativo);
-            }
-        }
-    }
-}

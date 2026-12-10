@@ -108,7 +108,8 @@ namespace RepoModManager
             return true;
         }
 
-        public static bool DeveIgnorarNaPromocaoGit(string caminhoRelativo)
+        // Itens exclusivos do repositorio Estavel (NUNCA baixar do Beta e NUNCA apagar do Estavel)
+        public static bool DeveProtegerNoEstavel(string caminhoRelativo)
         {
             if (string.IsNullOrWhiteSpace(caminhoRelativo))
                 return true;
@@ -119,11 +120,90 @@ namespace RepoModManager
                 norm.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
                 return true;
 
-            // Protege qualquer executável (.exe) na raiz ou em subpastas (ex.: Instalador/RepoModManager.exe)
             if (norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 return true;
 
+            if (norm.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaInstaladorRepo + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals("PRIVACIDADE.md", StringComparison.OrdinalIgnoreCase))
+                return true;
+
             return false;
+        }
+
+        // Lixo de runtime, cache, logs, backups e pasta Admin (NUNCA vem do Beta e E REMOVIDO se sobrar no Estavel)
+        public static bool EhLixoProibidoNaPromocao(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            string[] prefixosPasta =
+            {
+                AppConfig.PastaBepInEx + "/cache",
+                AppConfig.PastaBepInEx + "/" + AppConfig.PastaAdmin,
+                AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.PastaAdmin,
+                AppConfig.PastaModsPrivados,
+                AppConfig.PastaNossoOff,
+                AppConfig.PastaNossoOffLegado,
+                AppConfig.PastaBackupEstavel,
+                AppConfig.PastaBackupBeta,
+                AppConfig.PastaBackupAmigo,
+                AppConfig.PastaDadosInternos,
+                AppConfig.PastaArquivosGrandesRepo
+            };
+
+            foreach (string pref in prefixosPasta)
+            {
+                if (norm.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
+                    norm.StartsWith(pref + "/", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            string ns = AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/";
+            string[] arquivosExatos =
+            {
+                ns + AppConfig.ArquivoEstado,
+                ns + AppConfig.ArquivoManifesto,
+                ns + AppConfig.ArquivoManifestoGrandesLocal,
+                ns + AppConfig.ArquivoSyncAssinado,
+                ns + AppConfig.ArquivoLog,
+                AppConfig.ArquivoLog,
+                AppConfig.PastaBepInEx + "/LogOutput.log",
+                AppConfig.PastaBepInEx + "/LogSmart.log",
+                AppConfig.PastaBepInEx + "/" + AppConfig.ArquivoNoobLog
+            };
+
+            foreach (string arq in arquivosExatos)
+            {
+                if (norm.Equals(arq, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            if (norm.StartsWith(ns + AppConfig.PastaNoobLog + "/", StringComparison.OrdinalIgnoreCase) &&
+                norm.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith("/" + AppConfig.ArquivoMarcadorNosso, StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/" + AppConfig.ArquivoMarcadorBeta, StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/" + AppConfig.ArquivoMarcadorBase, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".large_tmp", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".old_update", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        public static bool DeveIgnorarNaPromocaoGit(string caminhoRelativo)
+        {
+            return DeveProtegerNoEstavel(caminhoRelativo) || EhLixoProibidoNaPromocao(caminhoRelativo);
         }
 
         public static PlanoPromocaoBeta CalcularPlanoPromocao(
@@ -147,9 +227,15 @@ namespace RepoModManager
                 string relWin = GameStorageService.ObterCaminhoRelativo(pastaRepoEstavel, arquivoDisco);
                 string rel = relWin.Replace('\\', '/');
 
-                if (DeveIgnorarNaPromocaoGit(rel))
+                if (DeveProtegerNoEstavel(rel))
                 {
                     plano.ProtegidosIgnorados++;
+                    continue;
+                }
+
+                if (EhLixoProibidoNaPromocao(rel))
+                {
+                    plano.Removidos.Add(rel);
                     continue;
                 }
 
@@ -316,39 +402,47 @@ namespace RepoModManager
                 }
             }
 
-            if (plano.Removidos.Count > 0)
+            await Task.Run(() =>
             {
-                await Task.Run(() =>
+                foreach (string relRem in plano.Removidos)
                 {
-                    foreach (string relRem in plano.Removidos)
+                    if (DeveProtegerNoEstavel(relRem))
+                        continue;
+
+                    string caminho = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, relRem);
+                    if (File.Exists(caminho))
                     {
-                        if (DeveIgnorarNaPromocaoGit(relRem))
-                            continue;
-
-                        string caminho = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, relRem);
-                        if (File.Exists(caminho))
-                        {
-                            GameStorageService.ExcluirArquivoSeguro(caminho);
-                            aoLog?.Invoke("DEL", "Removido do Estável: " + relRem);
-                        }
+                        GameStorageService.ExcluirArquivoSeguro(caminho);
+                        aoLog?.Invoke("DEL", "Removido do Estável: " + relRem);
                     }
+                }
 
-                    foreach (string sub in Directory.GetDirectories(plano.PastaRepoEstavel))
-                    {
-                        if (Path.GetFileName(sub).Equals(".git", StringComparison.OrdinalIgnoreCase))
-                            continue;
+                foreach (string sub in Directory.GetDirectories(plano.PastaRepoEstavel))
+                {
+                    string nomeSub = Path.GetFileName(sub);
+                    if (nomeSub.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                        nomeSub.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                        GameStorageService.LimparPastasVazias(sub);
-                        GameStorageService.RemoverPastaSeVazia(sub);
-                    }
-                });
-            }
+                    GameStorageService.LimparPastasVazias(sub);
+                    GameStorageService.RemoverPastaSeVazia(sub);
+                }
+            });
         }
 
         public static string ObterStatusCurtoGit(string pastaRepo)
         {
             var res = ExecutarGit(pastaRepo, "status --porcelain");
             return res.Sucesso ? res.StdOut.Trim() : "";
+        }
+
+        public static ResultadoComandoGit ReverterAlteracoesLocais(string pastaRepoEstavel)
+        {
+            var resCheckout = ExecutarGit(pastaRepoEstavel, "checkout -- .");
+            if (!resCheckout.Sucesso)
+                return resCheckout;
+
+            return ExecutarGit(pastaRepoEstavel, "clean -fd -e Instalador/ -e *.exe -e PRIVACIDADE.md");
         }
 
         public static ResultadoComandoGit TentarPullSeLimpo(string pastaRepoEstavel, Action<string, string> aoLog)
@@ -417,8 +511,8 @@ namespace RepoModManager
             string corpoCommit,
             Action<string, string> aoLog)
         {
-            // 1. Stage de TODA a raiz do repositório (pastas, subpastas, adições, edições e remoções), exceto .exe
-            var addRes = ExecutarGit(pastaRepoEstavel, "add -A -- . \":(exclude)*.exe\"");
+            // 1. Stage de TODA a raiz do repositório (incluindo .gitignore e large_files.json), exceto .exe e Instalador/
+            var addRes = ExecutarGit(pastaRepoEstavel, "add -A -- . \":(exclude)*.exe\" \":(exclude)Instalador/\"");
             if (!addRes.Sucesso)
                 return addRes;
 

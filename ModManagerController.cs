@@ -3118,7 +3118,18 @@ namespace RepoModManager
                 {
                     if (dlgAud.ShowDialog(owner) != DialogResult.OK)
                     {
-                        Log("AVISO", "Git Commit & Push abortado pelo Fiscal Pré-Push. Os arquivos foram aplicados localmente para correção.", Color.Gold);
+                        Log("AVISO", "Git Commit & Push abortado pelo Fiscal Pré-Push.", Color.Gold);
+                        bool reverter = await ConfirmarInternoAsync(
+                            "Reverter alterações no Estável?",
+                            "O push foi cancelado pelo Fiscal Pré-Push.\n\nDeseja reverter/limpar as alterações locais em repo_mods_git para não deixar sujeira pendente?",
+                            "Sim, limpar repo_mods_git", "Manter para corrigir", alerta: true);
+                        if (reverter)
+                        {
+                            var revRes = await Task.Run(() => RepoPromotionService.ReverterAlteracoesLocais(pastaRepoEstavel));
+                            Log(revRes.Sucesso ? "GIT" : "ERRO",
+                                revRes.Sucesso ? "Alterações locais revertidas em repo_mods_git." : ("Falha ao reverter: " + revRes.StdErr),
+                                revRes.Sucesso ? Color.LightSkyBlue : Color.Salmon);
+                        }
                         return;
                     }
                 }

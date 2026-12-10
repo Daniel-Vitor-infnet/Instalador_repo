@@ -11,20 +11,20 @@ namespace RepoModManager
 {
     public sealed class UiModernoSidebarForm : BaseModManagerForm
     {
-        private static readonly Color BgWindow = Color.FromArgb(10, 12, 15);
-        private static readonly Color BgTopBar = Color.FromArgb(14, 17, 22);
-        private static readonly Color BgSidebar = Color.FromArgb(8, 10, 13);
-        private static readonly Color BgCard = Color.FromArgb(19, 23, 30);
-        private static readonly Color BgCardSubtle = Color.FromArgb(14, 17, 23);
-        private static readonly Color BorderCard = Color.FromArgb(44, 51, 64);
+        private static readonly Color BgWindow = Color.FromArgb(10, 12, 16);
+        private static readonly Color BgTopBar = Color.FromArgb(14, 17, 23);
+        private static readonly Color BgSidebar = Color.FromArgb(9, 11, 15);
+        private static readonly Color BgCard = Color.FromArgb(18, 22, 30);
+        private static readonly Color BgCardSubtle = Color.FromArgb(13, 16, 22);
+        private static readonly Color BorderCard = Color.FromArgb(40, 48, 62);
 
         private static readonly Color TextPrimary = Color.FromArgb(242, 244, 248);
         private static readonly Color TextSecondary = Color.FromArgb(158, 168, 184);
         private static readonly Color TextMuted = Color.FromArgb(104, 114, 130);
 
-        // Identidade R.E.P.O. (tema vermelho + fundos escuros)
-        private static readonly Color AccentOrange = Color.FromArgb(239, 68, 68);
-        private static readonly Color AccentAmberBright = Color.FromArgb(251, 191, 36);
+        // Identidade R.E.P.O. (vermelho coeso + grafite frio; ambar/amarelo apenas em badges semanticas)
+        private static readonly Color AccentOrange = Color.FromArgb(220, 38, 38);
+        private static readonly Color AccentAmberBright = Color.FromArgb(248, 113, 113);
         private static readonly Color AccentOrangeDeep = Color.FromArgb(153, 27, 27);
         private static readonly Color AccentBlue = Color.FromArgb(56, 189, 248);
         private static readonly Color AccentEmerald = Color.FromArgb(34, 197, 94);
@@ -33,13 +33,13 @@ namespace RepoModManager
         private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
         private static readonly Color AccentCrimson = Color.FromArgb(225, 29, 72);
 
-        // Fundos escuros padronizados (mesmo estilo dos botões Vanilla / Desabilitar)
+        // Fundos escuros padronizados
         private static readonly Color FillDarkEmerald = Color.FromArgb(15, 40, 26);
         private static readonly Color FillDarkBlue = Color.FromArgb(16, 33, 50);
         private static readonly Color FillDarkTeal = Color.FromArgb(14, 42, 42);
-        private static readonly Color FillDarkAmber = Color.FromArgb(38, 28, 16);
-        private static readonly Color FillDarkOrange = Color.FromArgb(46, 16, 20);
-        private static readonly Color FillDarkCrimson = Color.FromArgb(42, 19, 25);
+        private static readonly Color FillDarkAmber = Color.FromArgb(36, 28, 16);
+        private static readonly Color FillDarkOrange = Color.FromArgb(42, 16, 20);
+        private static readonly Color FillDarkCrimson = Color.FromArgb(42, 18, 24);
 
         private sealed class LinhaAnalisada
         {
@@ -199,33 +199,34 @@ namespace RepoModManager
             HabilitarArrasteJanela(picIcone);
 
             // --- BARRA SUPERIOR COM SEMIBOT + CONTROLES ---
-            pnlTopBar = new DoubleBufferedPanel { Dock = DockStyle.Top, Height = 88, BackColor = BgTopBar };
+            pnlTopBar = new DoubleBufferedPanel { Dock = DockStyle.Top, Height = 94, BackColor = BgTopBar };
             var borderTopBar = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = BorderCard };
 
-            // Desenho do personagem Semibot do R.E.P.O. no topo esquerdo
+            // Semibot centralizado sobre a coluna da sidebar (208px)
             avatarSemibot = new RepoSemibotControl
             {
-                Location = new Point(28, 7),
+                Location = new Point(64, 10),
                 Size = new Size(80, 74)
             };
 
+            // Titulo + Pill de versao centralizados sobre a area de conteudo direita (X=226..842)
             var lblBrand = new Label
             {
                 Text = "R.E.P.O. // MOD MANAGER",
                 ForeColor = TextPrimary,
                 Font = new Font("Consolas", 14.5F, FontStyle.Bold),
-                Location = new Point(198, 8),
-                Size = new Size(270, 34),
+                Location = new Point(324, 10),
+                Size = new Size(260, 32),
                 TextAlign = ContentAlignment.MiddleRight
             };
 
             var cardVer = new RoundedPanel
             {
-                Location = new Point(478, 9),
+                Location = new Point(594, 10),
                 Size = new Size(150, 32),
                 FillColor = FillDarkOrange,
                 BorderColor = AccentOrange,
-                BorderThickness = 2,
+                BorderThickness = 1,
                 CornerRadius = 6,
                 ShowCornerBrackets = true,
                 BracketColor = AccentAmberBright
@@ -236,21 +237,22 @@ namespace RepoModManager
                 Dock = DockStyle.Fill,
                 BackColor = Color.Transparent,
                 ForeColor = AccentAmberBright,
-                Font = new Font("Consolas", 11F, FontStyle.Bold),
+                Font = new Font("Consolas", 10.5F, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleCenter
             };
             cardVer.Controls.Add(lblVerPill);
 
-            btnPrint = CriarBotao("Tirar Print (Ctrl+V)", new Point(142, 44), new Size(168, 36), BgCardSubtle, BorderCard);
+            // 3 botoes alinhados exatamente com os cards de 616px abaixo (226 + 198 + 11 + 198 + 11 + 198 = 842)
+            btnPrint = CriarBotao("Tirar Print (Ctrl+V)", new Point(226, 48), new Size(198, 36), BgCardSubtle, BorderCard);
             btnPrint.Font = new Font("Segoe UI", 8.75F, FontStyle.Bold);
             btnPrint.Click += (s, e) => ExecutarCapturaPrint(btnPrint);
 
-            btnAcesso = CriarBotao("Acesso ADM / Beta", new Point(320, 44), new Size(172, 36), BgCardSubtle, BorderCard);
+            btnAcesso = CriarBotao("Acesso ADM / Beta", new Point(435, 48), new Size(198, 36), BgCardSubtle, BorderCard);
             btnAcesso.Font = new Font("Segoe UI", 8.75F, FontStyle.Bold);
             btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
 
-            btnInst = CriarBotao("Atualizar Launcher", new Point(502, 44), new Size(216, 36), FillDarkOrange, AccentAmberBright);
-            btnInst.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            btnInst = CriarBotao("Atualizar Launcher", new Point(644, 48), new Size(198, 36), BgCardSubtle, AccentOrange);
+            btnInst.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
             btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
 
             pnlTopBar.Controls.AddRange(new Control[]
@@ -276,8 +278,8 @@ namespace RepoModManager
             navInicio = CriarNav("Início", 38, AccentOrange, () => SelecionarPagina(0));
             navModos = CriarNav("Versão e Gráficos", 80, AccentOrange, () => SelecionarPagina(1));
             navConsole = CriarNav("Registros e Logs", 122, AccentOrange, () => SelecionarPagina(2));
-            navAdmin = CriarNav("Administração", 164, AccentAmber, () => SelecionarPagina(3));
-            navAnalisador = CriarNav("Analisador de Logs", 206, AccentAmber, () => SelecionarPagina(4));
+            navAdmin = CriarNav("Administração", 164, AccentAmberBright, () => SelecionarPagina(3));
+            navAnalisador = CriarNav("Analisador de Logs", 206, AccentAmberBright, () => SelecionarPagina(4));
 
             var pnlSideFoot = new Panel { Dock = DockStyle.Bottom, Height = 196, BackColor = BgSidebar };
             var sepSideFoot = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = BorderCard };
@@ -385,7 +387,7 @@ namespace RepoModManager
                 Visible = false,
                 Cursor = Cursors.Hand
             };
-            var sepAvisoMods = new Panel { Dock = DockStyle.Bottom, Height = 2, BackColor = Color.FromArgb(253, 186, 116) };
+            var sepAvisoMods = new Panel { Dock = DockStyle.Bottom, Height = 2, BackColor = AccentAmberBright };
             lblAviso = new Label
             {
                 Dock = DockStyle.Fill,
@@ -401,7 +403,7 @@ namespace RepoModManager
             {
                 Dock = DockStyle.Top,
                 Height = 32,
-                BackColor = Color.FromArgb(180, 83, 9),
+                BackColor = AccentOrangeDeep,
                 Visible = false
             };
             lblBannerOcupado = new Label
@@ -516,10 +518,10 @@ namespace RepoModManager
             var lblGrafTit = new Label { Text = "// PERFIL GRÁFICO", ForeColor = TextMuted, Font = new Font("Consolas", 8F, FontStyle.Bold), Location = new Point(18, 14), AutoSize = true };
             lblGrafCur = new Label { Location = new Point(18, 32), Size = new Size(580, 20), ForeColor = TextPrimary, Font = new Font("Segoe UI", 9.75F, FontStyle.Bold) };
 
-            btnGfBat = CriarBotao("Batata\nNotebook / sem placa de vídeo", new Point(18, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentAmber);
-            btnGfDes = CriarBotao("Desempenho\nMais FPS, visual leve", new Point(166, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentTeal);
-            btnGfOri = CriarBotao("Original\nPadrão do jogo", new Point(314, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentOrange);
-            btnGfQua = CriarBotao("Qualidade\nVisual aprimorado", new Point(462, 60), new Size(136, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentYellow);
+            btnGfBat = CriarBotao("Batata\nNotebook / sem placa de vídeo", new Point(17, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentAmber);
+            btnGfDes = CriarBotao("Desempenho\nMais FPS, visual leve", new Point(165, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentTeal);
+            btnGfOri = CriarBotao("Original\nPadrão do jogo", new Point(313, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentOrange);
+            btnGfQua = CriarBotao("Qualidade\nVisual aprimorado", new Point(461, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentYellow);
 
             btnGfBat.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Batata);
             btnGfDes.Click += async (s, e) => await Controller.AplicarModoGraficoAsync(this, ModoGrafico.Desempenho);
@@ -529,7 +531,7 @@ namespace RepoModManager
             lblGrafDica = new Label { Location = new Point(18, 156), Size = new Size(580, 24), ForeColor = TextMuted, Font = new Font("Segoe UI", 8F) };
             cardGraf.Controls.AddRange(new Control[] { lblGrafTit, lblGrafCur, btnGfBat, btnGfDes, btnGfOri, btnGfQua, lblGrafDica });
 
-            var cardModo = new RoundedPanel { Location = new Point(18, 222), Size = new Size(616, 196), FillColor = BgCard, BorderColor = Color.FromArgb(88, 62, 32), CornerRadius = 12 };
+            var cardModo = new RoundedPanel { Location = new Point(18, 222), Size = new Size(616, 196), FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 12 };
             var lblModoTit = new Label { Text = "// VERSÃO DO MODPACK (BETA / ADM)", ForeColor = AccentAmberBright, Font = new Font("Consolas", 8F, FontStyle.Bold), Location = new Point(18, 14), AutoSize = true };
             lblModoCur = new Label { Location = new Point(18, 32), Size = new Size(580, 20), ForeColor = TextPrimary, Font = new Font("Segoe UI", 9.75F, FontStyle.Bold) };
 
@@ -592,7 +594,7 @@ namespace RepoModManager
             // ============================================================
             pgAdmin = new DoubleBufferedPanel { Dock = DockStyle.Fill };
 
-            var cardEst = new RoundedPanel { Location = new Point(18, 10), Size = new Size(616, 170), FillColor = BgCard, BorderColor = Color.FromArgb(46, 72, 114), CornerRadius = 12 };
+            var cardEst = new RoundedPanel { Location = new Point(18, 10), Size = new Size(616, 170), FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 12 };
             var lblEstT = new Label { Text = "CONFIGURAÇÃO DO ESTADO (BepInEx\\NoobSupremo\\estado.txt)", Location = new Point(16, 12), AutoSize = true, ForeColor = Color.FromArgb(147, 197, 253), Font = new Font("Segoe UI", 8.25F, FontStyle.Bold) };
 
             btnEstRecarregar = CriarBotao("Recarregar", new Point(432, 8), new Size(84, 24), BgCardSubtle, BorderCard);
@@ -638,7 +640,7 @@ namespace RepoModManager
                 chkEstLogsDiag, btnEstSalvar, lblEstNota
             });
 
-            var cardAdm = new RoundedPanel { Location = new Point(18, 188), Size = new Size(616, 228), FillColor = BgCard, BorderColor = Color.FromArgb(92, 70, 34), CornerRadius = 12 };
+            var cardAdm = new RoundedPanel { Location = new Point(18, 188), Size = new Size(616, 228), FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 12 };
             var lblAdmT = new Label { Text = "FERRAMENTAS DO HOST (ADM)", Location = new Point(16, 12), AutoSize = true, ForeColor = AccentAmberBright, Font = new Font("Segoe UI", 8.5F, FontStyle.Bold) };
 
             chkLau = new CheckBox { Text = "Ignorar trava do launcher", Location = new Point(16, 38), AutoSize = true, ForeColor = TextPrimary };
@@ -658,12 +660,12 @@ namespace RepoModManager
             chkMod.CheckedChanged += (s, e) => { if (!_sync) Controller.DefinirIgnorarUpdateMods(chkMod.Checked); };
 
             btnSync = CriarBotao("Carimbar Sync\nnet_sync.dat", new Point(16, 74), new Size(139, 58), FillDarkOrange, AccentOrange);
-            btnSyncConfigs = CriarBotao("Travas de Config\nGit Beta (DLL / CFG)", new Point(163, 74), new Size(139, 58), FillDarkBlue, AccentBlue);
-            btnWl = CriarBotao("ModsPermitidos\nWhitelist Host", new Point(310, 74), new Size(139, 58), BgCardSubtle, BorderCard);
-            btnPubTxt = CriarBotao("Modo Público\nGerenciar Publico.txt", new Point(457, 74), new Size(141, 58), FillDarkTeal, AccentTeal);
-            btnPromover = CriarBotao("Promover Beta → Estável\nGit Commit & Push + Fiscal", new Point(16, 148), new Size(286, 58), FillDarkEmerald, AccentEmerald);
-            btnMigrar = CriarBotao("Migrar Canal\nDiff Estável ⇄ Beta", new Point(310, 148), new Size(139, 58), FillDarkAmber, AccentAmber);
-            btnAuditar = CriarBotao("Auditar Pack\nFiscal de Erros", new Point(457, 148), new Size(141, 58), BgCardSubtle, BorderCard);
+            btnSyncConfigs = CriarBotao("Travas de Config\nLocal Beta (DLL / CFG)", new Point(164, 74), new Size(139, 58), FillDarkBlue, AccentBlue);
+            btnWl = CriarBotao("ModsPermitidos\nWhitelist Host", new Point(312, 74), new Size(139, 58), BgCardSubtle, BorderCard);
+            btnPubTxt = CriarBotao("Modo Público\nGerenciar Publico.txt", new Point(460, 74), new Size(139, 58), FillDarkTeal, AccentTeal);
+            btnPromover = CriarBotao("Promover Beta → Estável\nGit Commit & Push + Fiscal", new Point(16, 148), new Size(287, 58), FillDarkEmerald, AccentEmerald);
+            btnMigrar = CriarBotao("Migrar Canal\nDiff Estável ⇄ Beta", new Point(312, 148), new Size(139, 58), FillDarkAmber, AccentAmber);
+            btnAuditar = CriarBotao("Auditar Pack\nFiscal de Erros", new Point(460, 148), new Size(139, 58), BgCardSubtle, BorderCard);
 
             btnSync.Click += async (s, e) => await Controller.CarimbarNetSyncAdminAsync(this);
             btnSyncConfigs.Click += (s, e) => Controller.AbrirEditorTravasConfigAdmin(this);
@@ -775,7 +777,7 @@ namespace RepoModManager
                 Location = new Point(226, 18),
                 Size = new Size(58, 58),
                 RingAccentColor = AccentAmberBright,
-                RingBackgroundColor = Color.FromArgb(46, 30, 18)
+                RingBackgroundColor = Color.FromArgb(44, 20, 26)
             };
 
             lblOverlayIcone = new Label
@@ -1532,8 +1534,8 @@ namespace RepoModManager
                 btnInst.Text = s.InstaladorDesatualizado
                     ? "⚠  ATUALIZAR LAUNCHER!"
                     : "Atualizar Launcher";
-                btnInst.FillColor = s.InstaladorDesatualizado ? Color.FromArgb(62, 18, 28) : FillDarkOrange;
-                btnInst.BorderColor = s.InstaladorDesatualizado ? Color.FromArgb(251, 113, 133) : AccentAmberBright;
+                btnInst.FillColor = s.InstaladorDesatualizado ? Color.FromArgb(72, 18, 28) : BgCardSubtle;
+                btnInst.BorderColor = s.InstaladorDesatualizado ? Color.FromArgb(251, 113, 133) : AccentOrange;
                 btnInst.BorderThickness = s.InstaladorDesatualizado ? 2 : 1;
                 btnInst.Invalidate();
 

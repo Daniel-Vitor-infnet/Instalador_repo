@@ -179,7 +179,10 @@ namespace RepoModManager
                 return;
             }
 
+            bool ehRepoGit = Directory.Exists(Path.Combine(p.Root, ".git"));
+            bool ehCategoriaLogs = string.Equals(categoria, "LOGS", StringComparison.OrdinalIgnoreCase);
             int problemas = 0;
+            int ausentesGeradosPeloJogo = 0;
             var cacheLinhas = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var r in regras)
@@ -187,9 +190,20 @@ namespace RepoModManager
                 string cfgPath = ResolverCfgParaAuditoria(p.Config, r.FileName);
                 if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
                 {
+                    string normRef = (r.FileName ?? "").Trim().Replace('/', '\\');
+                    bool ehRuntimeNoob = normRef.StartsWith(@"..\NoobSupremo\", StringComparison.OrdinalIgnoreCase);
+
+                    // No repositorio Git, apenas configs customizados sao commitados; os demais o proprio jogo gera ao abrir.
+                    if (ehRuntimeNoob || (ehRepoGit && ehCategoriaLogs))
+                    {
+                        ausentesGeradosPeloJogo++;
+                        continue;
+                    }
+
                     problemas++;
-                    rel.Add(SeveridadeAuditoria.Erro, categoria, nomeExibicao,
-                        $"Referência quebrada: '{r.FileName}' não existe em BepInEx\\config (chave '{r.Key}').");
+                    var sevAusente = ehCategoriaLogs ? SeveridadeAuditoria.Aviso : SeveridadeAuditoria.Erro;
+                    rel.Add(sevAusente, categoria, nomeExibicao,
+                        $"Referência ausente: '{r.FileName}' ainda não existe em BepInEx\\config (chave '{r.Key}').");
                     continue;
                 }
 
@@ -214,8 +228,13 @@ namespace RepoModManager
             }
 
             if (problemas == 0)
-                rel.Add(SeveridadeAuditoria.Ok, categoria, nomeExibicao,
-                    $"Todas as {regras.Count} regra(s) bateram com arquivos e chaves reais em BepInEx\\config.");
+            {
+                int validadas = Math.Max(0, regras.Count - ausentesGeradosPeloJogo);
+                string msgOk = ausentesGeradosPeloJogo > 0
+                    ? $"OK: {validadas} regra(s) validadas no disco; {ausentesGeradosPeloJogo} pulada(s) (configs criadas pelo jogo/runtime)."
+                    : $"Todas as {regras.Count} regra(s) bateram com arquivos e chaves reais em BepInEx\\config.";
+                rel.Add(SeveridadeAuditoria.Ok, categoria, nomeExibicao, msgOk);
+            }
         }
 
         private static void AuditarPerfisGraficos(RepoPaths p, PackManifest manifest, RelatorioAuditoriaPack rel)

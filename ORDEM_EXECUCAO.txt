@@ -1,0 +1,1978 @@
+Execute exatamente as operacoes abaixo sem explorar arquivos fora da lista e sem refatorar codigo vizinho.
+Todas as edicoes sao pontuais em arquivos ja existentes dentro de D:\Drive\Backup_PC\Games\REPO\Instalador\.
+Mantenha a codificacao UTF-8 e os acentos em portugues intactos.
+
+================================================================================
+ITEM 1 — [EDITAR] RepoPromotionService.cs
+================================================================================
+
+--- 1A. Substituir DeveIgnorarNaPromocaoGit por protecao do Estavel + filtro de lixo ---
+
+===== LOCALIZAR =====
+        public static bool DeveIgnorarNaPromocaoGit(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            if (norm.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            // Protege qualquer executável (.exe) na raiz ou em subpastas (ex.: Instalador/RepoModManager.exe)
+            if (norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+===== SUBSTITUIR_POR =====
+        // Itens exclusivos do repositorio Estavel (NUNCA baixar do Beta e NUNCA apagar do Estavel)
+        public static bool DeveProtegerNoEstavel(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            if (norm.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(".git/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase) ||
+                norm.StartsWith(AppConfig.PastaInstaladorRepo + "/", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.Equals("PRIVACIDADE.md", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        // Lixo de runtime, cache, logs, backups e pasta Admin (NUNCA vem do Beta e E REMOVIDO se sobrar no Estavel)
+        public static bool EhLixoProibidoNaPromocao(string caminhoRelativo)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoRelativo))
+                return true;
+
+            string norm = caminhoRelativo.Replace('\\', '/').TrimStart('/');
+
+            string[] prefixosPasta =
+            {
+                AppConfig.PastaBepInEx + "/cache",
+                AppConfig.PastaBepInEx + "/" + AppConfig.PastaAdmin,
+                AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.PastaAdmin,
+                AppConfig.PastaModsPrivados,
+                AppConfig.PastaNossoOff,
+                AppConfig.PastaNossoOffLegado,
+                AppConfig.PastaBackupEstavel,
+                AppConfig.PastaBackupBeta,
+                AppConfig.PastaBackupAmigo,
+                AppConfig.PastaDadosInternos,
+                AppConfig.PastaArquivosGrandesRepo
+            };
+
+            foreach (string pref in prefixosPasta)
+            {
+                if (norm.Equals(pref, StringComparison.OrdinalIgnoreCase) ||
+                    norm.StartsWith(pref + "/", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            string ns = AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/";
+            string[] arquivosExatos =
+            {
+                ns + AppConfig.ArquivoEstado,
+                ns + AppConfig.ArquivoManifesto,
+                ns + AppConfig.ArquivoManifestoGrandesLocal,
+                ns + AppConfig.ArquivoSyncAssinado,
+                ns + AppConfig.ArquivoLog,
+                AppConfig.ArquivoLog,
+                AppConfig.PastaBepInEx + "/LogOutput.log",
+                AppConfig.PastaBepInEx + "/LogSmart.log",
+                AppConfig.PastaBepInEx + "/" + AppConfig.ArquivoNoobLog
+            };
+
+            foreach (string arq in arquivosExatos)
+            {
+                if (norm.Equals(arq, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            if (norm.StartsWith(ns + AppConfig.PastaNoobLog + "/", StringComparison.OrdinalIgnoreCase) &&
+                norm.EndsWith(".log", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith("/" + AppConfig.ArquivoMarcadorNosso, StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/" + AppConfig.ArquivoMarcadorBeta, StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith("/" + AppConfig.ArquivoMarcadorBase, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (norm.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".large_tmp", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".bak", StringComparison.OrdinalIgnoreCase) ||
+                norm.EndsWith(".old_update", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        public static bool DeveIgnorarNaPromocaoGit(string caminhoRelativo)
+        {
+            return DeveProtegerNoEstavel(caminhoRelativo) || EhLixoProibidoNaPromocao(caminhoRelativo);
+        }
+===== FIM_EDICAO =====
+
+--- 1B. Em CalcularPlanoPromocao: agendar lixo solto no Estavel para remocao ---
+
+===== LOCALIZAR =====
+            foreach (string arquivoDisco in Directory.GetFiles(pastaRepoEstavel, "*.*", SearchOption.AllDirectories))
+            {
+                string relWin = GameStorageService.ObterCaminhoRelativo(pastaRepoEstavel, arquivoDisco);
+                string rel = relWin.Replace('\\', '/');
+
+                if (DeveIgnorarNaPromocaoGit(rel))
+                {
+                    plano.ProtegidosIgnorados++;
+                    continue;
+                }
+
+                arquivosLocais[rel] = arquivoDisco;
+            }
+===== SUBSTITUIR_POR =====
+            foreach (string arquivoDisco in Directory.GetFiles(pastaRepoEstavel, "*.*", SearchOption.AllDirectories))
+            {
+                string relWin = GameStorageService.ObterCaminhoRelativo(pastaRepoEstavel, arquivoDisco);
+                string rel = relWin.Replace('\\', '/');
+
+                if (DeveProtegerNoEstavel(rel))
+                {
+                    plano.ProtegidosIgnorados++;
+                    continue;
+                }
+
+                if (EhLixoProibidoNaPromocao(rel))
+                {
+                    plano.Removidos.Add(rel);
+                    continue;
+                }
+
+                arquivosLocais[rel] = arquivoDisco;
+            }
+===== FIM_EDICAO =====
+
+--- 1C. Em AplicarPlanoNoDiscoAsync: permitir deletar lixo proibido e sempre limpar pastas vazias ---
+
+===== LOCALIZAR =====
+            if (plano.Removidos.Count > 0)
+            {
+                await Task.Run(() =>
+                {
+                    foreach (string relRem in plano.Removidos)
+                    {
+                        if (DeveIgnorarNaPromocaoGit(relRem))
+                            continue;
+
+                        string caminho = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, relRem);
+                        if (File.Exists(caminho))
+                        {
+                            GameStorageService.ExcluirArquivoSeguro(caminho);
+                            aoLog?.Invoke("DEL", "Removido do Estável: " + relRem);
+                        }
+                    }
+
+                    foreach (string sub in Directory.GetDirectories(plano.PastaRepoEstavel))
+                    {
+                        if (Path.GetFileName(sub).Equals(".git", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        GameStorageService.LimparPastasVazias(sub);
+                        GameStorageService.RemoverPastaSeVazia(sub);
+                    }
+                });
+            }
+===== SUBSTITUIR_POR =====
+            await Task.Run(() =>
+            {
+                foreach (string relRem in plano.Removidos)
+                {
+                    if (DeveProtegerNoEstavel(relRem))
+                        continue;
+
+                    string caminho = SyncConfigService.CombinarCaminhoRelativo(plano.PastaRepoEstavel, relRem);
+                    if (File.Exists(caminho))
+                    {
+                        GameStorageService.ExcluirArquivoSeguro(caminho);
+                        aoLog?.Invoke("DEL", "Removido do Estável: " + relRem);
+                    }
+                }
+
+                foreach (string sub in Directory.GetDirectories(plano.PastaRepoEstavel))
+                {
+                    string nomeSub = Path.GetFileName(sub);
+                    if (nomeSub.Equals(".git", StringComparison.OrdinalIgnoreCase) ||
+                        nomeSub.Equals(AppConfig.PastaInstaladorRepo, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    GameStorageService.LimparPastasVazias(sub);
+                    GameStorageService.RemoverPastaSeVazia(sub);
+                }
+            });
+===== FIM_EDICAO =====
+
+--- 1D. Adicionar ReverterAlteracoesLocais e blindar git add em ExecutarCommitEPush ---
+
+===== INSERIR_APOS =====
+        public static string ObterStatusCurtoGit(string pastaRepo)
+        {
+            var res = ExecutarGit(pastaRepo, "status --porcelain");
+            return res.Sucesso ? res.StdOut.Trim() : "";
+        }
+===== ADICIONAR =====
+
+        public static ResultadoComandoGit ReverterAlteracoesLocais(string pastaRepoEstavel)
+        {
+            var resCheckout = ExecutarGit(pastaRepoEstavel, "checkout -- .");
+            if (!resCheckout.Sucesso)
+                return resCheckout;
+
+            return ExecutarGit(pastaRepoEstavel, "clean -fd -e Instalador/ -e *.exe -e PRIVACIDADE.md");
+        }
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            // 1. Stage de TODA a raiz do repositório (pastas, subpastas, adições, edições e remoções), exceto .exe
+            var addRes = ExecutarGit(pastaRepoEstavel, "add -A -- . \":(exclude)*.exe\"");
+===== SUBSTITUIR_POR =====
+            // 1. Stage de TODA a raiz do repositório (incluindo .gitignore e large_files.json), exceto .exe e Instalador/
+            var addRes = ExecutarGit(pastaRepoEstavel, "add -A -- . \":(exclude)*.exe\" \":(exclude)Instalador/\"");
+===== FIM_EDICAO =====
+
+
+================================================================================
+ITEM 2 — [EDITAR] PackIntegrityAuditor.cs
+================================================================================
+
+--- 2A. Em AuditarArquivoRegrasCfg: nao acusar erro para .cfg gerados pelo jogo/runtime ---
+
+===== LOCALIZAR =====
+            int problemas = 0;
+            var cacheLinhas = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var r in regras)
+            {
+                string cfgPath = ResolverCfgParaAuditoria(p.Config, r.FileName);
+                if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
+                {
+                    problemas++;
+                    rel.Add(SeveridadeAuditoria.Erro, categoria, nomeExibicao,
+                        $"Referência quebrada: '{r.FileName}' não existe em BepInEx\\config (chave '{r.Key}').");
+                    continue;
+                }
+===== SUBSTITUIR_POR =====
+            bool ehRepoGit = Directory.Exists(Path.Combine(p.Root, ".git"));
+            bool ehCategoriaLogs = string.Equals(categoria, "LOGS", StringComparison.OrdinalIgnoreCase);
+            int problemas = 0;
+            int ausentesGeradosPeloJogo = 0;
+            var cacheLinhas = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var r in regras)
+            {
+                string cfgPath = ResolverCfgParaAuditoria(p.Config, r.FileName);
+                if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
+                {
+                    string normRef = (r.FileName ?? "").Trim().Replace('/', '\\');
+                    bool ehRuntimeNoob = normRef.StartsWith(@"..\NoobSupremo\", StringComparison.OrdinalIgnoreCase);
+
+                    // No repositorio Git, apenas configs customizados sao commitados; os demais o proprio jogo gera ao abrir.
+                    if (ehRuntimeNoob || (ehRepoGit && ehCategoriaLogs))
+                    {
+                        ausentesGeradosPeloJogo++;
+                        continue;
+                    }
+
+                    problemas++;
+                    var sevAusente = ehCategoriaLogs ? SeveridadeAuditoria.Aviso : SeveridadeAuditoria.Erro;
+                    rel.Add(sevAusente, categoria, nomeExibicao,
+                        $"Referência ausente: '{r.FileName}' ainda não existe em BepInEx\\config (chave '{r.Key}').");
+                    continue;
+                }
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            if (problemas == 0)
+                rel.Add(SeveridadeAuditoria.Ok, categoria, nomeExibicao,
+                    $"Todas as {regras.Count} regra(s) bateram com arquivos e chaves reais em BepInEx\\config.");
+===== SUBSTITUIR_POR =====
+            if (problemas == 0)
+            {
+                int validadas = Math.Max(0, regras.Count - ausentesGeradosPeloJogo);
+                string msgOk = ausentesGeradosPeloJogo > 0
+                    ? $"OK: {validadas} regra(s) validadas no disco; {ausentesGeradosPeloJogo} pulada(s) (configs criadas pelo jogo/runtime)."
+                    : $"Todas as {regras.Count} regra(s) bateram com arquivos e chaves reais em BepInEx\\config.";
+                rel.Add(SeveridadeAuditoria.Ok, categoria, nomeExibicao, msgOk);
+            }
+===== FIM_EDICAO =====
+
+
+================================================================================
+ITEM 3 — [EDITAR] ModManagerController.cs
+================================================================================
+
+--- 3A. Em PromoverBetaInternoAsync: oferecer limpeza do repo_mods_git se cancelar no Fiscal Pre-Push ---
+
+===== LOCALIZAR =====
+                using (var dlgAud = new FormAuditoriaPack(aud, modoPreFlight: true))
+                {
+                    if (dlgAud.ShowDialog(owner) != DialogResult.OK)
+                    {
+                        Log("AVISO", "Git Commit & Push abortado pelo Fiscal Pré-Push. Os arquivos foram aplicados localmente para correção.", Color.Gold);
+                        return;
+                    }
+                }
+===== SUBSTITUIR_POR =====
+                using (var dlgAud = new FormAuditoriaPack(aud, modoPreFlight: true))
+                {
+                    if (dlgAud.ShowDialog(owner) != DialogResult.OK)
+                    {
+                        Log("AVISO", "Git Commit & Push abortado pelo Fiscal Pré-Push.", Color.Gold);
+                        bool reverter = await ConfirmarInternoAsync(
+                            "Reverter alterações no Estável?",
+                            "O push foi cancelado pelo Fiscal Pré-Push.\n\nDeseja reverter/limpar as alterações locais em repo_mods_git para não deixar sujeira pendente?",
+                            "Sim, limpar repo_mods_git", "Manter para corrigir", alerta: true);
+                        if (reverter)
+                        {
+                            var revRes = await Task.Run(() => RepoPromotionService.ReverterAlteracoesLocais(pastaRepoEstavel));
+                            Log(revRes.Sucesso ? "GIT" : "ERRO",
+                                revRes.Sucesso ? "Alterações locais revertidas em repo_mods_git." : ("Falha ao reverter: " + revRes.StdErr),
+                                revRes.Sucesso ? Color.LightSkyBlue : Color.Salmon);
+                        }
+                        return;
+                    }
+                }
+===== FIM_EDICAO =====
+
+
+================================================================================
+ITEM 4 — [EDITAR] Interfaces\UiPrimitives.cs
+================================================================================
+
+--- 4A. Corrigir centralizacao vertical e horizontal de texto em ModernButton.OnPaint ---
+
+===== LOCALIZAR =====
+            if (string.IsNullOrEmpty(sub))
+            {
+                int inset = Math.Max(1, BorderThickness) + 2;
+                var textRect = new Rectangle(
+                    inset,
+                    inset,
+                    Math.Max(1, Width - inset * 2),
+                    Math.Max(1, Height - inset * 2));
+                TextRenderer.DrawText(g, titulo, Font, textRect, titleColor,
+                    TextFormatFlags.HorizontalCenter |
+                    TextFormatFlags.VerticalCenter |
+                    TextFormatFlags.WordBreak |
+                    TextFormatFlags.NoPrefix |
+                    TextFormatFlags.NoPadding);
+            }
+            else
+            {
+                int padX = (int)Math.Round(8 * sc);
+                int topPad = (int)Math.Round(((IsSelected && ShowActiveBadge) ? 28 : 10) * sc);
+                int titleH = (int)Math.Round(22 * sc);
+                var titleRect = new Rectangle(padX, topPad, Width - padX * 2, titleH);
+                var subRect = new Rectangle(padX, titleRect.Bottom + 1, Width - padX * 2, Math.Max(10, Height - titleRect.Bottom - (int)Math.Round(6 * sc)));
+
+                TextRenderer.DrawText(g, titulo, Font, titleRect, titleColor,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                using (var subFont = new Font("Segoe UI", 7.5F * sc, FontStyle.Regular))
+                {
+                    TextRenderer.DrawText(g, sub, subFont, subRect, subColor,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+            }
+===== SUBSTITUIR_POR =====
+            var flagsBase = TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+            if (string.IsNullOrEmpty(sub))
+            {
+                int inset = Math.Max(2, (int)Math.Ceiling(borderW)) + 4;
+                var bounds = new Rectangle(
+                    inset,
+                    inset,
+                    Math.Max(1, Width - inset * 2),
+                    Math.Max(1, Height - inset * 2));
+
+                Size medido = TextRenderer.MeasureText(g, titulo, Font, new Size(bounds.Width, int.MaxValue), flagsBase | TextFormatFlags.WordBreak);
+                if (medido.Height <= Font.Height + 4)
+                {
+                    TextRenderer.DrawText(g, titulo, Font, bounds, titleColor,
+                        flagsBase | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    int y = bounds.Top + Math.Max(0, (bounds.Height - medido.Height) / 2);
+                    var rectCentro = new Rectangle(bounds.Left, y, bounds.Width, Math.Min(bounds.Height, medido.Height));
+                    TextRenderer.DrawText(g, titulo, Font, rectCentro, titleColor, flagsBase | TextFormatFlags.WordBreak);
+                }
+            }
+            else
+            {
+                int padX = (int)Math.Round(10 * sc);
+                int topArea = (IsSelected && ShowActiveBadge) ? (int)Math.Round(24 * sc) : (int)Math.Round(6 * sc);
+                int botArea = (int)Math.Round(6 * sc);
+                int areaW = Math.Max(10, Width - padX * 2);
+                int areaH = Math.Max(10, Height - topArea - botArea);
+                int gap = (int)Math.Round(3 * sc);
+
+                using (var subFont = new Font("Segoe UI", 7.5F * sc, FontStyle.Regular))
+                {
+                    Size szTit = TextRenderer.MeasureText(g, titulo, Font, new Size(areaW, int.MaxValue), flagsBase | TextFormatFlags.SingleLine);
+                    Size szSub = TextRenderer.MeasureText(g, sub, subFont, new Size(areaW, int.MaxValue), flagsBase | TextFormatFlags.WordBreak);
+
+                    int totalH = szTit.Height + gap + szSub.Height;
+                    int startY = topArea + Math.Max(0, (areaH - totalH) / 2);
+
+                    var titleRect = new Rectangle(padX, startY, areaW, szTit.Height);
+                    var subRect = new Rectangle(padX, titleRect.Bottom + gap, areaW, Math.Max(10, Height - (titleRect.Bottom + gap) - botArea));
+
+                    TextRenderer.DrawText(g, titulo, Font, titleRect, titleColor,
+                        flagsBase | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, sub, subFont, subRect, subColor,
+                        flagsBase | TextFormatFlags.Top | TextFormatFlags.WordBreak);
+                }
+            }
+===== FIM_EDICAO =====
+
+--- 4B. Remover tom amarronzado do item ativo na SidebarNavItem ---
+
+===== LOCALIZAR =====
+                using (var p = BaseModManagerForm.CriarPathArredondado(pill, Math.Max(4, (int)Math.Round(7 * sc))))
+                using (var fill = new SolidBrush(Color.FromArgb(26, 24, 22)))
+                using (var border = new Pen(Color.FromArgb(150, AccentColor), 1))
+===== SUBSTITUIR_POR =====
+                using (var p = BaseModManagerForm.CriarPathArredondado(pill, Math.Max(4, (int)Math.Round(7 * sc))))
+                using (var fill = new SolidBrush(Color.FromArgb(30, 18, 22)))
+                using (var border = new Pen(Color.FromArgb(150, AccentColor), 1))
+===== FIM_EDICAO =====
+
+
+================================================================================
+ITEM 5 — [EDITAR] Interfaces\UiModernoSidebarForm.cs
+================================================================================
+
+--- 5A. Padronizar paleta Vermelho R.E.P.O. + Grafite escuro (sem mistura vermelho/laranja/marrom) ---
+
+===== LOCALIZAR =====
+        private static readonly Color BgWindow = Color.FromArgb(10, 12, 15);
+        private static readonly Color BgTopBar = Color.FromArgb(14, 17, 22);
+        private static readonly Color BgSidebar = Color.FromArgb(8, 10, 13);
+        private static readonly Color BgCard = Color.FromArgb(19, 23, 30);
+        private static readonly Color BgCardSubtle = Color.FromArgb(14, 17, 23);
+        private static readonly Color BorderCard = Color.FromArgb(44, 51, 64);
+
+        private static readonly Color TextPrimary = Color.FromArgb(242, 244, 248);
+        private static readonly Color TextSecondary = Color.FromArgb(158, 168, 184);
+        private static readonly Color TextMuted = Color.FromArgb(104, 114, 130);
+
+        // Identidade R.E.P.O. (tema vermelho + fundos escuros)
+        private static readonly Color AccentOrange = Color.FromArgb(239, 68, 68);
+        private static readonly Color AccentAmberBright = Color.FromArgb(251, 191, 36);
+        private static readonly Color AccentOrangeDeep = Color.FromArgb(153, 27, 27);
+        private static readonly Color AccentBlue = Color.FromArgb(56, 189, 248);
+        private static readonly Color AccentEmerald = Color.FromArgb(34, 197, 94);
+        private static readonly Color AccentTeal = Color.FromArgb(20, 184, 166);
+        private static readonly Color AccentYellow = Color.FromArgb(234, 179, 8);
+        private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
+        private static readonly Color AccentCrimson = Color.FromArgb(225, 29, 72);
+
+        // Fundos escuros padronizados (mesmo estilo dos botões Vanilla / Desabilitar)
+        private static readonly Color FillDarkEmerald = Color.FromArgb(15, 40, 26);
+        private static readonly Color FillDarkBlue = Color.FromArgb(16, 33, 50);
+        private static readonly Color FillDarkTeal = Color.FromArgb(14, 42, 42);
+        private static readonly Color FillDarkAmber = Color.FromArgb(38, 28, 16);
+        private static readonly Color FillDarkOrange = Color.FromArgb(46, 16, 20);
+        private static readonly Color FillDarkCrimson = Color.FromArgb(42, 19, 25);
+===== SUBSTITUIR_POR =====
+        private static readonly Color BgWindow = Color.FromArgb(10, 12, 16);
+        private static readonly Color BgTopBar = Color.FromArgb(14, 17, 23);
+        private static readonly Color BgSidebar = Color.FromArgb(9, 11, 15);
+        private static readonly Color BgCard = Color.FromArgb(18, 22, 30);
+        private static readonly Color BgCardSubtle = Color.FromArgb(13, 16, 22);
+        private static readonly Color BorderCard = Color.FromArgb(40, 48, 62);
+
+        private static readonly Color TextPrimary = Color.FromArgb(242, 244, 248);
+        private static readonly Color TextSecondary = Color.FromArgb(158, 168, 184);
+        private static readonly Color TextMuted = Color.FromArgb(104, 114, 130);
+
+        // Identidade R.E.P.O. (vermelho coeso + grafite frio; ambar/amarelo apenas em badges semanticas)
+        private static readonly Color AccentOrange = Color.FromArgb(220, 38, 38);
+        private static readonly Color AccentAmberBright = Color.FromArgb(248, 113, 113);
+        private static readonly Color AccentOrangeDeep = Color.FromArgb(153, 27, 27);
+        private static readonly Color AccentBlue = Color.FromArgb(56, 189, 248);
+        private static readonly Color AccentEmerald = Color.FromArgb(34, 197, 94);
+        private static readonly Color AccentTeal = Color.FromArgb(20, 184, 166);
+        private static readonly Color AccentYellow = Color.FromArgb(234, 179, 8);
+        private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
+        private static readonly Color AccentCrimson = Color.FromArgb(225, 29, 72);
+
+        // Fundos escuros padronizados
+        private static readonly Color FillDarkEmerald = Color.FromArgb(15, 40, 26);
+        private static readonly Color FillDarkBlue = Color.FromArgb(16, 33, 50);
+        private static readonly Color FillDarkTeal = Color.FromArgb(14, 42, 42);
+        private static readonly Color FillDarkAmber = Color.FromArgb(36, 28, 16);
+        private static readonly Color FillDarkOrange = Color.FromArgb(42, 16, 20);
+        private static readonly Color FillDarkCrimson = Color.FromArgb(42, 18, 24);
+===== FIM_EDICAO =====
+
+--- 5B. Centralizar barra superior (Semibot sobre a sidebar + titulo/versao e 3 botoes alinhados aos cards) ---
+
+===== LOCALIZAR =====
+            // --- BARRA SUPERIOR COM SEMIBOT + CONTROLES ---
+            pnlTopBar = new DoubleBufferedPanel { Dock = DockStyle.Top, Height = 88, BackColor = BgTopBar };
+            var borderTopBar = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = BorderCard };
+
+            // Desenho do personagem Semibot do R.E.P.O. no topo esquerdo
+            avatarSemibot = new RepoSemibotControl
+            {
+                Location = new Point(28, 7),
+                Size = new Size(80, 74)
+            };
+
+            var lblBrand = new Label
+            {
+                Text = "R.E.P.O. // MOD MANAGER",
+                ForeColor = TextPrimary,
+                Font = new Font("Consolas", 14.5F, FontStyle.Bold),
+                Location = new Point(198, 8),
+                Size = new Size(270, 34),
+                TextAlign = ContentAlignment.MiddleRight
+            };
+
+            var cardVer = new RoundedPanel
+            {
+                Location = new Point(478, 9),
+                Size = new Size(150, 32),
+                FillColor = FillDarkOrange,
+                BorderColor = AccentOrange,
+                BorderThickness = 2,
+                CornerRadius = 6,
+                ShowCornerBrackets = true,
+                BracketColor = AccentAmberBright
+            };
+            var lblVerPill = new Label
+            {
+                Text = "VERSÃO v" + AppConfig.VersaoApp,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                ForeColor = AccentAmberBright,
+                Font = new Font("Consolas", 11F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleCenter
+            };
+            cardVer.Controls.Add(lblVerPill);
+
+            btnPrint = CriarBotao("Tirar Print (Ctrl+V)", new Point(142, 44), new Size(168, 36), BgCardSubtle, BorderCard);
+            btnPrint.Font = new Font("Segoe UI", 8.75F, FontStyle.Bold);
+            btnPrint.Click += (s, e) => ExecutarCapturaPrint(btnPrint);
+
+            btnAcesso = CriarBotao("Acesso ADM / Beta", new Point(320, 44), new Size(172, 36), BgCardSubtle, BorderCard);
+            btnAcesso.Font = new Font("Segoe UI", 8.75F, FontStyle.Bold);
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+
+            btnInst = CriarBotao("Atualizar Launcher", new Point(502, 44), new Size(216, 36), FillDarkOrange, AccentAmberBright);
+            btnInst.Font = new Font("Segoe UI", 9.5F, FontStyle.Bold);
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+===== SUBSTITUIR_POR =====
+            // --- BARRA SUPERIOR COM SEMIBOT + CONTROLES ---
+            pnlTopBar = new DoubleBufferedPanel { Dock = DockStyle.Top, Height = 94, BackColor = BgTopBar };
+            var borderTopBar = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = BorderCard };
+
+            // Semibot centralizado sobre a coluna da sidebar (208px)
+            avatarSemibot = new RepoSemibotControl
+            {
+                Location = new Point(64, 10),
+                Size = new Size(80, 74)
+            };
+
+            // Titulo + Pill de versao centralizados sobre a area de conteudo direita (X=226..842)
+            var lblBrand = new Label
+            {
+                Text = "R.E.P.O. // MOD MANAGER",
+                ForeColor = TextPrimary,
+                Font = new Font("Consolas", 14.5F, FontStyle.Bold),
+                Location = new Point(324, 10),
+                Size = new Size(260, 32),
+                TextAlign = ContentAlignment.MiddleRight
+            };
+
+            var cardVer = new RoundedPanel
+            {
+                Location = new Point(594, 10),
+                Size = new Size(150, 32),
+                FillColor = FillDarkOrange,
+                BorderColor = AccentOrange,
+                BorderThickness = 1,
+                CornerRadius = 6,
+                ShowCornerBrackets = true,
+                BracketColor = AccentAmberBright
+            };
+            var lblVerPill = new Label
+            {
+                Text = "VERSÃO v" + AppConfig.VersaoApp,
+                Dock = DockStyle.Fill,
+                BackColor = Color.Transparent,
+                ForeColor = AccentAmberBright,
+                Font = new Font("Consolas", 10.5F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleCenter
+            };
+            cardVer.Controls.Add(lblVerPill);
+
+            // 3 botoes alinhados exatamente com os cards de 616px abaixo (226 + 198 + 11 + 198 + 11 + 198 = 842)
+            btnPrint = CriarBotao("Tirar Print (Ctrl+V)", new Point(226, 48), new Size(198, 36), BgCardSubtle, BorderCard);
+            btnPrint.Font = new Font("Segoe UI", 8.75F, FontStyle.Bold);
+            btnPrint.Click += (s, e) => ExecutarCapturaPrint(btnPrint);
+
+            btnAcesso = CriarBotao("Acesso ADM / Beta", new Point(435, 48), new Size(198, 36), BgCardSubtle, BorderCard);
+            btnAcesso.Font = new Font("Segoe UI", 8.75F, FontStyle.Bold);
+            btnAcesso.Click += async (s, e) => await Controller.AlternarAcessoAsync(this);
+
+            btnInst = CriarBotao("Atualizar Launcher", new Point(644, 48), new Size(198, 36), BgCardSubtle, AccentOrange);
+            btnInst.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            btnInst.Click += async (s, e) => await Controller.AtualizarInstaladorAsync(this);
+===== FIM_EDICAO =====
+
+--- 5C. Harmonizar sidebar, faixas de aviso, cards de graficos/modos/admin e overlay ---
+
+===== LOCALIZAR =====
+            navInicio = CriarNav("Início", 38, AccentOrange, () => SelecionarPagina(0));
+            navModos = CriarNav("Versão e Gráficos", 80, AccentOrange, () => SelecionarPagina(1));
+            navConsole = CriarNav("Registros e Logs", 122, AccentOrange, () => SelecionarPagina(2));
+            navAdmin = CriarNav("Administração", 164, AccentAmber, () => SelecionarPagina(3));
+            navAnalisador = CriarNav("Analisador de Logs", 206, AccentAmber, () => SelecionarPagina(4));
+===== SUBSTITUIR_POR =====
+            navInicio = CriarNav("Início", 38, AccentOrange, () => SelecionarPagina(0));
+            navModos = CriarNav("Versão e Gráficos", 80, AccentOrange, () => SelecionarPagina(1));
+            navConsole = CriarNav("Registros e Logs", 122, AccentOrange, () => SelecionarPagina(2));
+            navAdmin = CriarNav("Administração", 164, AccentAmberBright, () => SelecionarPagina(3));
+            navAnalisador = CriarNav("Analisador de Logs", 206, AccentAmberBright, () => SelecionarPagina(4));
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            var sepAvisoMods = new Panel { Dock = DockStyle.Bottom, Height = 2, BackColor = Color.FromArgb(253, 186, 116) };
+===== SUBSTITUIR_POR =====
+            var sepAvisoMods = new Panel { Dock = DockStyle.Bottom, Height = 2, BackColor = AccentAmberBright };
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            pnlBannerOcupado = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 32,
+                BackColor = Color.FromArgb(180, 83, 9),
+                Visible = false
+            };
+===== SUBSTITUIR_POR =====
+            pnlBannerOcupado = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = 32,
+                BackColor = AccentOrangeDeep,
+                Visible = false
+            };
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            btnGfBat = CriarBotao("Batata\nNotebook / sem placa de vídeo", new Point(18, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentAmber);
+            btnGfDes = CriarBotao("Desempenho\nMais FPS, visual leve", new Point(166, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentTeal);
+            btnGfOri = CriarBotao("Original\nPadrão do jogo", new Point(314, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentOrange);
+            btnGfQua = CriarBotao("Qualidade\nVisual aprimorado", new Point(462, 60), new Size(136, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentYellow);
+===== SUBSTITUIR_POR =====
+            btnGfBat = CriarBotao("Batata\nNotebook / sem placa de vídeo", new Point(17, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentAmber);
+            btnGfDes = CriarBotao("Desempenho\nMais FPS, visual leve", new Point(165, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentTeal);
+            btnGfOri = CriarBotao("Original\nPadrão do jogo", new Point(313, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentOrange);
+            btnGfQua = CriarBotao("Qualidade\nVisual aprimorado", new Point(461, 60), new Size(138, 90), BgCardSubtle, BorderCard, showBadge: true, selectedAccent: AccentYellow);
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            var cardModo = new RoundedPanel { Location = new Point(18, 222), Size = new Size(616, 196), FillColor = BgCard, BorderColor = Color.FromArgb(88, 62, 32), CornerRadius = 12 };
+===== SUBSTITUIR_POR =====
+            var cardModo = new RoundedPanel { Location = new Point(18, 222), Size = new Size(616, 196), FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 12 };
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            var cardEst = new RoundedPanel { Location = new Point(18, 10), Size = new Size(616, 170), FillColor = BgCard, BorderColor = Color.FromArgb(46, 72, 114), CornerRadius = 12 };
+===== SUBSTITUIR_POR =====
+            var cardEst = new RoundedPanel { Location = new Point(18, 10), Size = new Size(616, 170), FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 12 };
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            var cardAdm = new RoundedPanel { Location = new Point(18, 188), Size = new Size(616, 228), FillColor = BgCard, BorderColor = Color.FromArgb(92, 70, 34), CornerRadius = 12 };
+===== SUBSTITUIR_POR =====
+            var cardAdm = new RoundedPanel { Location = new Point(18, 188), Size = new Size(616, 228), FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 12 };
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            btnSync = CriarBotao("Carimbar Sync\nnet_sync.dat", new Point(16, 74), new Size(139, 58), FillDarkOrange, AccentOrange);
+            btnSyncConfigs = CriarBotao("Travas de Config\nGit Beta (DLL / CFG)", new Point(163, 74), new Size(139, 58), FillDarkBlue, AccentBlue);
+            btnWl = CriarBotao("ModsPermitidos\nWhitelist Host", new Point(310, 74), new Size(139, 58), BgCardSubtle, BorderCard);
+            btnPubTxt = CriarBotao("Modo Público\nGerenciar Publico.txt", new Point(457, 74), new Size(141, 58), FillDarkTeal, AccentTeal);
+            btnPromover = CriarBotao("Promover Beta → Estável\nGit Commit & Push + Fiscal", new Point(16, 148), new Size(286, 58), FillDarkEmerald, AccentEmerald);
+            btnMigrar = CriarBotao("Migrar Canal\nDiff Estável ⇄ Beta", new Point(310, 148), new Size(139, 58), FillDarkAmber, AccentAmber);
+            btnAuditar = CriarBotao("Auditar Pack\nFiscal de Erros", new Point(457, 148), new Size(141, 58), BgCardSubtle, BorderCard);
+===== SUBSTITUIR_POR =====
+            btnSync = CriarBotao("Carimbar Sync\nnet_sync.dat", new Point(16, 74), new Size(139, 58), FillDarkOrange, AccentOrange);
+            btnSyncConfigs = CriarBotao("Travas de Config\nLocal Beta (DLL / CFG)", new Point(164, 74), new Size(139, 58), FillDarkBlue, AccentBlue);
+            btnWl = CriarBotao("ModsPermitidos\nWhitelist Host", new Point(312, 74), new Size(139, 58), BgCardSubtle, BorderCard);
+            btnPubTxt = CriarBotao("Modo Público\nGerenciar Publico.txt", new Point(460, 74), new Size(139, 58), FillDarkTeal, AccentTeal);
+            btnPromover = CriarBotao("Promover Beta → Estável\nGit Commit & Push + Fiscal", new Point(16, 148), new Size(287, 58), FillDarkEmerald, AccentEmerald);
+            btnMigrar = CriarBotao("Migrar Canal\nDiff Estável ⇄ Beta", new Point(312, 148), new Size(139, 58), FillDarkAmber, AccentAmber);
+            btnAuditar = CriarBotao("Auditar Pack\nFiscal de Erros", new Point(460, 148), new Size(139, 58), BgCardSubtle, BorderCard);
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            spinnerOverlay = new AnimatedSpinnerControl
+            {
+                Location = new Point(226, 18),
+                Size = new Size(58, 58),
+                RingAccentColor = AccentAmberBright,
+                RingBackgroundColor = Color.FromArgb(46, 30, 18)
+            };
+===== SUBSTITUIR_POR =====
+            spinnerOverlay = new AnimatedSpinnerControl
+            {
+                Location = new Point(226, 18),
+                Size = new Size(58, 58),
+                RingAccentColor = AccentAmberBright,
+                RingBackgroundColor = Color.FromArgb(44, 20, 26)
+            };
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+                btnInst.Text = s.InstaladorDesatualizado
+                    ? "⚠  ATUALIZAR LAUNCHER!"
+                    : "Atualizar Launcher";
+                btnInst.FillColor = s.InstaladorDesatualizado ? Color.FromArgb(62, 18, 28) : FillDarkOrange;
+                btnInst.BorderColor = s.InstaladorDesatualizado ? Color.FromArgb(251, 113, 133) : AccentAmberBright;
+                btnInst.BorderThickness = s.InstaladorDesatualizado ? 2 : 1;
+                btnInst.Invalidate();
+===== SUBSTITUIR_POR =====
+                btnInst.Text = s.InstaladorDesatualizado
+                    ? "⚠  ATUALIZAR LAUNCHER!"
+                    : "Atualizar Launcher";
+                btnInst.FillColor = s.InstaladorDesatualizado ? Color.FromArgb(72, 18, 28) : BgCardSubtle;
+                btnInst.BorderColor = s.InstaladorDesatualizado ? Color.FromArgb(251, 113, 133) : AccentOrange;
+                btnInst.BorderThickness = s.InstaladorDesatualizado ? 2 : 1;
+                btnInst.Invalidate();
+===== FIM_EDICAO =====
+
+
+================================================================================
+ITEM 6 — [EDITAR] ConfigLocksAdminService.cs
+================================================================================
+
+--- 6A. Adicionar campos de status Git (anti-confusao para configs sem commit) nos modelos ---
+
+===== LOCALIZAR =====
+    internal sealed class ChaveCfgGitBeta
+    {
+        public string Secao { get; set; } = "";
+        public string Chave { get; set; } = "";
+        public string ValorGitBeta { get; set; } = "";
+        public string Descricao { get; set; } = "";
+        public string ValorPadrao { get; set; } = "";
+        public string TipoOuAceitos { get; set; } = "";
+        public ModoTravaConfig Modo { get; set; } = ModoTravaConfig.Neutro;
+    }
+
+    internal sealed class ArquivoCfgGitBeta
+    {
+        public string CaminhoRelativoRepo { get; set; } = "";
+        public string CaminhoRelativoCfg { get; set; } = "";
+        public string ShaRemoto { get; set; } = "";
+        public string PluginGuid { get; set; } = "";
+        public string PluginNome { get; set; } = "";
+        public string DllAssociada { get; set; } = "";
+        public ModoTravaConfig ModoArquivo { get; set; } = ModoTravaConfig.Neutro;
+        public List<ChaveCfgGitBeta> Chaves { get; set; } = new List<ChaveCfgGitBeta>();
+
+        public bool TemQualquerRegra =>
+            ModoArquivo != ModoTravaConfig.Neutro || Chaves.Any(c => c.Modo != ModoTravaConfig.Neutro);
+    }
+===== SUBSTITUIR_POR =====
+    internal sealed class ChaveCfgGitBeta
+    {
+        public string Secao { get; set; } = "";
+        public string Chave { get; set; } = "";
+        public string ValorGitBeta { get; set; } = "";
+        public string ValorHeadGit { get; set; } = "";
+        public bool TemValorHeadGit { get; set; }
+        public string Descricao { get; set; } = "";
+        public string ValorPadrao { get; set; } = "";
+        public string TipoOuAceitos { get; set; } = "";
+        public ModoTravaConfig Modo { get; set; } = ModoTravaConfig.Neutro;
+    }
+
+    internal sealed class ArquivoCfgGitBeta
+    {
+        public string CaminhoRelativoRepo { get; set; } = "";
+        public string CaminhoRelativoCfg { get; set; } = "";
+        public string ShaRemoto { get; set; } = "";
+        public string PluginGuid { get; set; } = "";
+        public string PluginNome { get; set; } = "";
+        public string DllAssociada { get; set; } = "";
+        public string StatusGit { get; set; } = ""; // "" = limpo | "MODIFICADO" | "NOVO"
+        public ModoTravaConfig ModoArquivo { get; set; } = ModoTravaConfig.Neutro;
+        public List<ChaveCfgGitBeta> Chaves { get; set; } = new List<ChaveCfgGitBeta>();
+
+        public bool TemQualquerRegra =>
+            ModoArquivo != ModoTravaConfig.Neutro || Chaves.Any(c => c.Modo != ModoTravaConfig.Neutro);
+    }
+===== FIM_EDICAO =====
+
+--- 6B. Adicionar SalvarPastaRepoBeta e leitor local com diagnostico Git (sem baixar do GitHub) ---
+
+===== INSERIR_APOS =====
+#if !STORE_BUILD
+        public static string ObterPastaRepoBetaSalvaOuPadrao()
+        {
+            try
+            {
+                if (File.Exists(AppConfig.CaminhoConfigRepoBetaLocal))
+                {
+                    string salvo = File.ReadAllText(AppConfig.CaminhoConfigRepoBetaLocal, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(salvo) && Directory.Exists(salvo))
+                        return salvo;
+                }
+            }
+            catch { }
+            return Directory.Exists(AppConfig.PastaRepoBetaPadrao) ? AppConfig.PastaRepoBetaPadrao : "";
+        }
+#endif
+===== ADICIONAR =====
+
+#if !STORE_BUILD
+        public static void SalvarPastaRepoBeta(string pasta)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(pasta)) return;
+                Directory.CreateDirectory(AppConfig.PastaDadosAppLocal);
+                File.WriteAllText(AppConfig.CaminhoConfigRepoBetaLocal, pasta.Trim(), AppConfig.Utf8SemBom);
+            }
+            catch { }
+        }
+#endif
+
+        public static List<ArquivoCfgGitBeta> CarregarConfigsLocais(
+            string pastaBaseAlvo,
+            List<RegraTravaConfig> regrasSalvas,
+            out List<string> dllsLocais,
+            out string commitHeadCurto,
+            out int qtdCfgsSemCommit,
+            out int commitsSemPush,
+            out bool ehRepoGit)
+        {
+            dllsLocais = new List<string>();
+            commitHeadCurto = "";
+            qtdCfgsSemCommit = 0;
+            commitsSemPush = 0;
+            ehRepoGit = false;
+
+            var resultado = new List<ArquivoCfgGitBeta>();
+            if (string.IsNullOrWhiteSpace(pastaBaseAlvo) || !Directory.Exists(pastaBaseAlvo))
+                return resultado;
+
+            string dirPlugins = Path.Combine(pastaBaseAlvo, AppConfig.PastaBepInEx, "plugins");
+            if (Directory.Exists(dirPlugins))
+            {
+                foreach (string dll in Directory.GetFiles(dirPlugins, "*.dll", SearchOption.AllDirectories))
+                {
+                    string rel = GameStorageService.ObterCaminhoRelativo(pastaBaseAlvo, dll).Replace('\\', '/');
+                    dllsLocais.Add(rel);
+                }
+                dllsLocais.Sort(StringComparer.OrdinalIgnoreCase);
+            }
+
+            var statusPorRelCfg = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+#if !STORE_BUILD
+            ehRepoGit = Directory.Exists(Path.Combine(pastaBaseAlvo, ".git"));
+            if (ehRepoGit)
+            {
+                var rHead = RepoPromotionService.ExecutarGit(pastaBaseAlvo, "rev-parse --short HEAD");
+                if (rHead.Sucesso) commitHeadCurto = (rHead.StdOut ?? "").Trim();
+
+                var rAhead = RepoPromotionService.ExecutarGit(pastaBaseAlvo, "rev-list --count @{u}..HEAD");
+                if (rAhead.Sucesso) int.TryParse((rAhead.StdOut ?? "").Trim(), out commitsSemPush);
+
+                var rStatus = RepoPromotionService.ExecutarGit(pastaBaseAlvo, "status --porcelain -- BepInEx/config");
+                if (rStatus.Sucesso && !string.IsNullOrWhiteSpace(rStatus.StdOut))
+                {
+                    foreach (string rawLine in rStatus.StdOut.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (rawLine.Length < 4) continue;
+                        string xy = rawLine.Substring(0, 2);
+                        string pathPart = rawLine.Substring(3).Trim().Trim('"');
+                        int arrow = pathPart.IndexOf(" -> ", StringComparison.Ordinal);
+                        if (arrow >= 0) pathPart = pathPart.Substring(arrow + 4).Trim().Trim('"');
+
+                        string norm = pathPart.Replace('\\', '/');
+                        string prefCfg = AppConfig.PastaBepInEx + "/config/";
+                        if (!norm.StartsWith(prefCfg, StringComparison.OrdinalIgnoreCase)) continue;
+                        string relCfg = norm.Substring(prefCfg.Length);
+
+                        if (xy == "??" || xy.Contains("A")) statusPorRelCfg[relCfg] = "NOVO";
+                        else if (!xy.Contains("D")) statusPorRelCfg[relCfg] = "MODIFICADO";
+                    }
+                }
+            }
+#endif
+
+            string dirConfig = Path.Combine(pastaBaseAlvo, AppConfig.PastaBepInEx, "config");
+            if (!Directory.Exists(dirConfig))
+                return resultado;
+
+            foreach (string arqDisk in Directory.GetFiles(dirConfig, "*.cfg", SearchOption.AllDirectories))
+            {
+                string relCfg = GameStorageService.ObterCaminhoRelativo(dirConfig, arqDisk).Replace('\\', '/');
+                string relRepo = AppConfig.PastaBepInEx + "/config/" + relCfg;
+                string texto = "";
+                try { texto = File.ReadAllText(arqDisk, Encoding.UTF8); } catch { }
+
+                var parsed = ParseConteudoCfgRemoto(relRepo, "", texto, regrasSalvas);
+
+                if (statusPorRelCfg.TryGetValue(relCfg, out string stGit))
+                {
+                    parsed.StatusGit = stGit;
+                    qtdCfgsSemCommit++;
+#if !STORE_BUILD
+                    if (stGit == "MODIFICADO" && ehRepoGit)
+                    {
+                        var rShow = RepoPromotionService.ExecutarGit(pastaBaseAlvo, "show \"HEAD:" + relRepo + "\"");
+                        if (rShow.Sucesso && !string.IsNullOrEmpty(rShow.StdOut))
+                        {
+                            var mapaHead = ExtrairMapaValoresSimples(rShow.StdOut);
+                            foreach (var ch in parsed.Chaves)
+                            {
+                                if (mapaHead.TryGetValue(ch.Secao + "\u001F" + ch.Chave, out string valH))
+                                {
+                                    ch.ValorHeadGit = valH;
+                                    ch.TemValorHeadGit = true;
+                                }
+                            }
+                        }
+                    }
+#endif
+                }
+
+                resultado.Add(parsed);
+            }
+
+            return resultado
+                .OrderByDescending(a => a.TemQualquerRegra)
+                .ThenByDescending(a => !string.IsNullOrEmpty(a.StatusGit))
+                .ThenBy(a => a.CaminhoRelativoCfg, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+===== FIM_EDICAO =====
+
+--- 6C. Atualizar FormGerenciarTravasConfig: leitura local do repo Beta + busca dedicada por chave do config escolhido + avisos anti-confusao de edicao sem commit ---
+
+===== LOCALIZAR =====
+    // =========================================================================
+    // EDITOR VISUAL: 100% GIT BETA + ALTERNAR "POR MOD (.DLL)" / "POR CONFIG (.CFG)"
+    // =========================================================================
+    internal sealed class FormGerenciarTravasConfig : Form
+    {
+        private static readonly Color BgWindow = Color.FromArgb(11, 14, 19);
+        private static readonly Color BgCard = Color.FromArgb(19, 24, 33);
+        private static readonly Color BorderCard = Color.FromArgb(44, 53, 70);
+        private static readonly Color AccentOrange = Color.FromArgb(239, 68, 68);
+        private static readonly Color AccentEmerald = Color.FromArgb(34, 197, 94);
+        private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
+        private static readonly Color AccentBlue = Color.FromArgb(56, 189, 248);
+        private static readonly Color AccentCrimson = Color.FromArgb(225, 29, 72);
+
+        private readonly string _pastaJogo;
+        private readonly Action<string, string, Color> _log;
+
+        private Label lblCommitBeta, lblArquivoSel, lblResumoRodape;
+        private TextBox txtBusca;
+        private CheckBox chkSoComRegras;
+        private ComboBox cmbCfgDaDll;
+        private ModernButton btnModoVisao, btnAtualizarGit;
+        private ModernButton btnArqNeutro, btnArqImutavel, btnArqAdmin;
+        private ModernButton btnSalvar, btnCancelar;
+        private DataGridView gridEsquerda;
+        private DataGridView gridChaves;
+        private RichTextBox rtbInfoChave;
+
+        private bool _modoPorDll; // false = Por Config (.cfg) | true = Por Mod (.dll)
+        private List<RegraTravaConfig> _regrasForaDoGit = new List<RegraTravaConfig>();
+        private List<ArquivoCfgGitBeta> _todosArquivos = new List<ArquivoCfgGitBeta>();
+        private List<ArquivoCfgGitBeta> _arquivosVisiveis = new List<ArquivoCfgGitBeta>();
+        private List<ModDllAgrupadoGitBeta> _todasDlls = new List<ModDllAgrupadoGitBeta>();
+        private List<ModDllAgrupadoGitBeta> _dllsVisiveis = new List<ModDllAgrupadoGitBeta>();
+        private bool _carregando;
+        private bool _preenchendoChaves;
+        private bool _houveEdicao;
+
+        public bool SalvouAlteracoes { get; private set; }
+
+        public FormGerenciarTravasConfig(string pastaJogo, Action<string, string, Color> aoLog)
+        {
+            _pastaJogo = pastaJogo;
+            _log = aoLog;
+            MontarUi();
+            Shown += async (s, e) => await CarregarDoGitBetaAsync();
+        }
+===== SUBSTITUIR_POR =====
+    // =========================================================================
+    // EDITOR VISUAL: REPO BETA LOCAL + BUSCA POR CHAVE NO CONFIG ATUAL + AVISO GIT
+    // =========================================================================
+    internal sealed class FormGerenciarTravasConfig : Form
+    {
+        private static readonly Color BgWindow = Color.FromArgb(10, 12, 16);
+        private static readonly Color BgCard = Color.FromArgb(18, 22, 30);
+        private static readonly Color BorderCard = Color.FromArgb(40, 48, 62);
+        private static readonly Color AccentOrange = Color.FromArgb(220, 38, 38);
+        private static readonly Color AccentEmerald = Color.FromArgb(34, 197, 94);
+        private static readonly Color AccentAmber = Color.FromArgb(245, 158, 11);
+        private static readonly Color AccentBlue = Color.FromArgb(56, 189, 248);
+        private static readonly Color AccentCrimson = Color.FromArgb(225, 29, 72);
+
+        private readonly string _pastaJogo;
+        private readonly Action<string, string, Color> _log;
+        private string _pastaRepoBetaAtual = "";
+        private int _qtdSemCommit;
+        private int _commitsSemPush;
+
+        private Label lblCommitBeta, lblArquivoSel, lblResumoRodape;
+        private TextBox txtBusca, txtBuscaChave;
+        private CheckBox chkSoComRegras;
+        private ComboBox cmbCfgDaDll;
+        private ModernButton btnModoVisao, btnPastaBeta, btnAtualizarGit;
+        private ModernButton btnArqNeutro, btnArqImutavel, btnArqAdmin;
+        private ModernButton btnSalvar, btnCancelar;
+        private DataGridView gridEsquerda;
+        private DataGridView gridChaves;
+        private RichTextBox rtbInfoChave;
+
+        private bool _modoPorDll; // false = Por Config (.cfg) | true = Por Mod (.dll)
+        private List<RegraTravaConfig> _regrasForaDoGit = new List<RegraTravaConfig>();
+        private List<ArquivoCfgGitBeta> _todosArquivos = new List<ArquivoCfgGitBeta>();
+        private List<ArquivoCfgGitBeta> _arquivosVisiveis = new List<ArquivoCfgGitBeta>();
+        private List<ModDllAgrupadoGitBeta> _todasDlls = new List<ModDllAgrupadoGitBeta>();
+        private List<ModDllAgrupadoGitBeta> _dllsVisiveis = new List<ModDllAgrupadoGitBeta>();
+        private List<ChaveCfgGitBeta> _chavesVisiveis = new List<ChaveCfgGitBeta>();
+        private bool _carregando;
+        private bool _preenchendoChaves;
+        private bool _houveEdicao;
+
+        public bool SalvouAlteracoes { get; private set; }
+
+        public FormGerenciarTravasConfig(string pastaJogo, Action<string, string, Color> aoLog)
+        {
+            _pastaJogo = pastaJogo;
+            _log = aoLog;
+#if !STORE_BUILD
+            _pastaRepoBetaAtual = ConfigLocksAdminService.ObterPastaRepoBetaSalvaOuPadrao();
+#endif
+            if (string.IsNullOrEmpty(_pastaRepoBetaAtual))
+                _pastaRepoBetaAtual = _pastaJogo;
+
+            MontarUi();
+            Shown += async (s, e) => await CarregarLocalAsync();
+        }
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            Text = "Travas de Config (Git Beta) — Neutro / Imutável / Admin";
+            ClientSize = new Size(1080, 676);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = BgWindow;
+            ForeColor = Color.FromArgb(242, 244, 248);
+            Font = new Font("Segoe UI", 9F);
+
+            var pnlTopo = new Panel { Location = new Point(0, 0), Size = new Size(1080, 62), BackColor = Color.FromArgb(16, 20, 28) };
+            pnlTopo.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 2, BackColor = AccentOrange });
+            pnlTopo.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = BorderCard });
+
+            pnlTopo.Controls.Add(new Label
+            {
+                Location = new Point(16, 10), Size = new Size(680, 22), ForeColor = Color.White,
+                Font = new Font("Segoe UI", 11F, FontStyle.Bold), BackColor = Color.Transparent,
+                Text = "Travas de Config — 100% Git Beta (" + AppConfig.GitHubRepoBeta + ")"
+            });
+            pnlTopo.Controls.Add(new Label
+            {
+                Location = new Point(16, 35), Size = new Size(710, 18), ForeColor = Color.FromArgb(158, 168, 184),
+                Font = new Font("Segoe UI", 8.25F), BackColor = Color.Transparent,
+                Text = "Salvo criptografado/assinado em net_rules.dat  |  Neutro = livre  |  Imutável = só Git  |  Admin = só Admin"
+            });
+
+            btnModoVisao = CriarBtn("Ver por Mod (.dll)", new Point(734, 16), new Size(162, 30), Color.FromArgb(24, 30, 42), AccentOrange);
+            btnModoVisao.Click += (s, e) =>
+            {
+                _modoPorDll = !_modoPorDll;
+                btnModoVisao.Text = _modoPorDll ? "Ver por Config (.cfg)" : "Ver por Mod (.dll)";
+                btnModoVisao.Invalidate();
+                AplicarFiltroEsquerda();
+            };
+
+            btnAtualizarGit = CriarBtn("↻ Atualizar Git Beta", new Point(904, 16), new Size(160, 30), Color.FromArgb(16, 33, 50), AccentBlue);
+            btnAtualizarGit.Click += async (s, e) =>
+            {
+                if (_houveEdicao && MessageBox.Show(this, "Há alterações não salvas. Recarregar do Git Beta?", "Recarregar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                    return;
+                await CarregarDoGitBetaAsync();
+            };
+
+            pnlTopo.Controls.AddRange(new Control[] { btnModoVisao, btnAtualizarGit });
+
+            lblCommitBeta = new Label
+            {
+                Location = new Point(16, 75), Size = new Size(340, 18), ForeColor = Color.FromArgb(251, 191, 36),
+                Font = new Font("Consolas", 8.5F, FontStyle.Bold), AutoEllipsis = true, Text = "Consultando Git Beta..."
+            };
+
+            var lblBusca = new Label { Text = "Buscar mod/chave:", Location = new Point(368, 75), AutoSize = true, ForeColor = Color.FromArgb(180, 190, 206) };
+            txtBusca = new TextBox
+            {
+                Location = new Point(484, 72), Size = new Size(368, 23),
+                BackColor = BgCard, ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle
+            };
+            txtBusca.TextChanged += (s, e) => AplicarFiltroEsquerda();
+
+            chkSoComRegras = new CheckBox
+            {
+                Text = "Só com regras ativas", Location = new Point(868, 74), AutoSize = true,
+                ForeColor = Color.FromArgb(251, 191, 36)
+            };
+            chkSoComRegras.CheckedChanged += (s, e) => AplicarFiltroEsquerda();
+
+            int topCorpo = 108, altCorpo = 502;
+
+            gridEsquerda = CriarGrid(new Point(16, topCorpo), new Size(340, altCorpo), readOnly: true);
+            gridEsquerda.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Arquivo (.cfg)", FillWeight = 62 });
+            gridEsquerda.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Regra", FillWeight = 38 });
+            gridEsquerda.SelectionChanged += (s, e) => { if (!_carregando) AoSelecionarItemEsquerda(); };
+
+            var cardDireita = new RoundedPanel
+            {
+                Location = new Point(368, topCorpo), Size = new Size(696, altCorpo),
+                FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 8
+            };
+
+            lblArquivoSel = new Label
+            {
+                Location = new Point(12, 10), Size = new Size(440, 20), ForeColor = AccentBlue,
+                Font = new Font("Segoe UI", 9.25F, FontStyle.Bold), BackColor = Color.Transparent, AutoEllipsis = true
+            };
+
+            cmbCfgDaDll = new ComboBox
+            {
+                Location = new Point(460, 8), Size = new Size(224, 24), DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(14, 17, 24), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Visible = false
+            };
+            cmbCfgDaDll.SelectedIndexChanged += (s, e) => { if (!_carregando) ExibirArquivoCfg(ObterArquivoAtual()); };
+
+            btnArqNeutro = CriarBtn("Arquivo: Neutro", new Point(12, 38), new Size(194, 28), Color.FromArgb(38, 28, 16), AccentAmber);
+            btnArqNeutro.Click += (s, e) => DefinirModoArquivoInteiro(ModoTravaConfig.Neutro);
+
+            btnArqImutavel = CriarBtn("🔒 Bloquear Arq: Imutável", new Point(214, 38), new Size(226, 28), Color.FromArgb(42, 19, 25), AccentCrimson);
+            btnArqImutavel.Click += (s, e) => DefinirModoArquivoInteiro(ModoTravaConfig.Imutavel);
+
+            btnArqAdmin = CriarBtn("👑 Bloquear Arq: Admin", new Point(448, 38), new Size(236, 28), Color.FromArgb(16, 33, 50), AccentBlue);
+            btnArqAdmin.Click += (s, e) => DefinirModoArquivoInteiro(ModoTravaConfig.Admin);
+
+            int altGrid = altCorpo - 188;
+            gridChaves = CriarGrid(new Point(12, 74), new Size(672, altGrid), readOnly: false);
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Neutro", FillWeight = 10 });
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Imutável", FillWeight = 11 });
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Admin", FillWeight = 9 });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Chave", FillWeight = 26, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Valor (Git Beta)", FillWeight = 20, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Efeito", FillWeight = 24, ReadOnly = true });
+
+            gridChaves.CurrentCellDirtyStateChanged += (s, e) =>
+            {
+                if (gridChaves.IsCurrentCellDirty && gridChaves.CurrentCell != null && gridChaves.CurrentCell.ColumnIndex <= 2)
+                    gridChaves.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            gridChaves.CellValueChanged += (s, e) =>
+            {
+                if (_preenchendoChaves || e.RowIndex < 0 || e.ColumnIndex > 2) return;
+                AoClicarModoChave(e.RowIndex, e.ColumnIndex);
+            };
+            gridChaves.SelectionChanged += (s, e) =>
+            {
+                if (gridChaves.CurrentRow != null) MostrarDetalhesChave(gridChaves.CurrentRow.Index);
+            };
+
+            rtbInfoChave = new RichTextBox
+            {
+                Location = new Point(12, 74 + altGrid + 8), Size = new Size(672, 94),
+                ReadOnly = true, BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(11, 13, 18), ForeColor = Color.FromArgb(226, 232, 240), Font = new Font("Consolas", 8.5F)
+            };
+
+            cardDireita.Controls.AddRange(new Control[]
+            {
+                lblArquivoSel, cmbCfgDaDll, btnArqNeutro, btnArqImutavel, btnArqAdmin, gridChaves, rtbInfoChave
+            });
+
+            lblResumoRodape = new Label
+            {
+                Location = new Point(16, 630), Size = new Size(710, 22),
+                ForeColor = Color.FromArgb(147, 197, 253), Font = new Font("Segoe UI", 8.75F, FontStyle.Bold), AutoEllipsis = true
+            };
+
+            btnCancelar = CriarBtn("Cancelar", new Point(740, 622), new Size(110, 36), Color.FromArgb(42, 19, 25), AccentCrimson);
+            btnCancelar.Click += (s, e) => Close();
+
+            btnSalvar = CriarBtn("✓ Salvar net_rules.dat", new Point(858, 622), new Size(206, 36), Color.FromArgb(15, 42, 28), AccentEmerald);
+            btnSalvar.Font = new Font("Segoe UI", 9.25F, FontStyle.Bold);
+            btnSalvar.Click += (s, e) => SalvarTudoEFechar();
+
+            Controls.AddRange(new Control[]
+            {
+                pnlTopo, lblCommitBeta, lblBusca, txtBusca, chkSoComRegras,
+                gridEsquerda, cardDireita, lblResumoRodape, btnCancelar, btnSalvar
+            });
+        }
+
+        private async Task CarregarDoGitBetaAsync()
+        {
+            if (_carregando) return;
+            _carregando = true;
+            AlternarControles(false);
+            gridEsquerda.Rows.Clear();
+            gridChaves.Rows.Clear();
+            rtbInfoChave.Clear();
+            _todosArquivos.Clear();
+            _todasDlls.Clear();
+            _houveEdicao = false;
+            lblCommitBeta.Text = "Consultando Git Beta...";
+
+            try
+            {
+                var commit = await GitHubService.ConsultarUltimoCommitAsync(AppConfig.GitHubRepoBeta, AppConfig.GitHubBranchBeta);
+                if (!commit.Sucesso) { lblResumoRodape.Text = "Erro Git Beta: " + commit.Erro; return; }
+
+                var arvore = await GitHubService.ConsultarArvoreGitHubAsync(commit.TreeSha, AppConfig.GitHubRepoBeta, permitirFallbackZip: true);
+                if (!arvore.Sucesso || arvore.ArquivosMod == null) { lblResumoRodape.Text = "Falha ao ler árvore do Git Beta."; return; }
+
+                var dllsRemotas = arvore.ArquivosMod.Keys
+                    .Where(k => SyncConfigService.EhItemPastaPlugins(k) && k.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                var cfgsRemotos = arvore.ArquivosMod
+                    .Where(kv => SyncConfigService.EhItemPastaConfig(kv.Key) && kv.Key.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase))
+                    .OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                lblCommitBeta.Text = $"Git Beta @ {commit.CommitCurto} ({dllsRemotas.Count} DLLs • {cfgsRemotos.Count} .cfg)";
+                var regrasSalvas = ConfigLocksAdminService.CarregarRegras(_pastaJogo, fallbackGlobalAdmin: true);
+
+                var baixados = new ArquivoCfgGitBeta[cfgsRemotos.Count];
+                int concluido = 0;
+
+                using (var sem = new SemaphoreSlim(6))
+                {
+                    var tasks = new List<Task>(cfgsRemotos.Count);
+                    for (int i = 0; i < cfgsRemotos.Count; i++)
+                    {
+                        int idx = i;
+                        var par = cfgsRemotos[idx];
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            await sem.WaitAsync();
+                            try
+                            {
+                                byte[] bytes = await GitHubService.BaixarArquivoRawAsync(commit.CommitSha, par.Key, AppConfig.GitHubRepoBeta);
+                                baixados[idx] = ConfigLocksAdminService.ParseConteudoCfgRemoto(par.Key, par.Value, Encoding.UTF8.GetString(bytes), regrasSalvas);
+                            }
+                            catch
+                            {
+                                baixados[idx] = ConfigLocksAdminService.ParseConteudoCfgRemoto(par.Key, par.Value, "", regrasSalvas);
+                            }
+                            finally
+                            {
+                                int done = Interlocked.Increment(ref concluido);
+                                if (!IsDisposed && IsHandleCreated)
+                                {
+                                    try { BeginInvoke(new Action(() => { if (!IsDisposed) lblResumoRodape.Text = $"Baixando .cfg do Git Beta: {done}/{cfgsRemotos.Count}..."; })); }
+                                    catch { }
+                                }
+                                sem.Release();
+                            }
+                        }));
+                    }
+                    await Task.WhenAll(tasks);
+                }
+
+                _todosArquivos = baixados
+                    .Where(a => a != null)
+                    .OrderByDescending(a => a.TemQualquerRegra)
+                    .ThenBy(a => a.CaminhoRelativoCfg, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                _todasDlls = ConfigLocksAdminService.AgruparConfigsPorDllGitBeta(dllsRemotas, _todosArquivos);
+
+                _regrasForaDoGit = regrasSalvas
+                    .Where(r => !_todosArquivos.Any(a => ConfigLocksAdminService.RegraPertenceAoArquivo(r, a)))
+                    .ToList();
+            }
+            catch (Exception ex) { lblResumoRodape.Text = "Erro: " + ex.Message; }
+            finally { _carregando = false; }
+
+            AplicarFiltroEsquerda();
+            AlternarControles(true);
+        }
+
+        private void AplicarFiltroEsquerda()
+        {
+            bool antes = _carregando;
+            _carregando = true;
+            try
+            {
+                string busca = (txtBusca.Text ?? "").Trim();
+                bool soRegras = chkSoComRegras.Checked;
+                gridEsquerda.Rows.Clear();
+
+                if (_modoPorDll)
+                {
+                    gridEsquerda.Columns[0].HeaderText = "Mod (.dll no Git Beta)";
+                    _dllsVisiveis = _todasDlls.Where(d =>
+                    {
+                        if (soRegras && !d.TemQualquerRegra) return false;
+                        if (busca.Length == 0) return true;
+                        return d.NomeDll.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               d.Configs.Any(c => c.CaminhoRelativoCfg.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                                  c.Chaves.Any(k => k.Chave.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0));
+                    }).ToList();
+
+                    for (int i = 0; i < _dllsVisiveis.Count; i++)
+                    {
+                        var d = _dllsVisiveis[i];
+                        string resumo = $"{d.Configs.Count} cfg" + (d.TemQualquerRegra ? " ★" : "");
+                        gridEsquerda.Rows.Add(d.NomeDll, resumo);
+                        gridEsquerda.Rows[i].Cells[1].Style.ForeColor = d.TemQualquerRegra ? Color.FromArgb(251, 191, 36) : Color.FromArgb(148, 163, 184);
+                    }
+                }
+                else
+                {
+                    gridEsquerda.Columns[0].HeaderText = "Arquivo (.cfg no Git Beta)";
+                    _arquivosVisiveis = _todosArquivos.Where(a =>
+                    {
+                        if (soRegras && !a.TemQualquerRegra) return false;
+                        if (busca.Length == 0) return true;
+                        return a.CaminhoRelativoCfg.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               a.PluginGuid.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               a.DllAssociada.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               a.Chaves.Any(c => c.Chave.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0);
+                    }).ToList();
+
+                    for (int i = 0; i < _arquivosVisiveis.Count; i++)
+                    {
+                        gridEsquerda.Rows.Add(_arquivosVisiveis[i].CaminhoRelativoCfg, ResumoArquivo(_arquivosVisiveis[i]));
+                        ColorirLinhaArquivo(i);
+                    }
+                }
+
+                if (gridEsquerda.Rows.Count > 0) gridEsquerda.Rows[0].Selected = true;
+            }
+            finally { _carregando = antes; }
+
+            AoSelecionarItemEsquerda();
+            AtualizarResumoRodape();
+        }
+===== SUBSTITUIR_POR =====
+            Text = "Travas de Config (Local Beta) — Neutro / Imutável / Admin";
+            ClientSize = new Size(1080, 686);
+            StartPosition = FormStartPosition.CenterParent;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = BgWindow;
+            ForeColor = Color.FromArgb(242, 244, 248);
+            Font = new Font("Segoe UI", 9F);
+
+            var pnlTopo = new Panel { Location = new Point(0, 0), Size = new Size(1080, 62), BackColor = Color.FromArgb(14, 17, 23) };
+            pnlTopo.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 2, BackColor = AccentOrange });
+            pnlTopo.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = BorderCard });
+
+            pnlTopo.Controls.Add(new Label
+            {
+                Location = new Point(16, 10), Size = new Size(570, 22), ForeColor = Color.White,
+                Font = new Font("Segoe UI", 11F, FontStyle.Bold), BackColor = Color.Transparent,
+                Text = "Travas de Config — Pasta Local (Beta)"
+            });
+            pnlTopo.Controls.Add(new Label
+            {
+                Location = new Point(16, 35), Size = new Size(590, 18), ForeColor = Color.FromArgb(158, 168, 184),
+                Font = new Font("Segoe UI", 8.25F), BackColor = Color.Transparent,
+                Text = "Lê BepInEx\\config local  |  Neutro = livre  |  Imutável = só Git  |  Admin = só Admin"
+            });
+
+            btnModoVisao = CriarBtn("Ver por Mod (.dll)", new Point(620, 16), new Size(146, 30), Color.FromArgb(24, 30, 42), AccentOrange);
+            btnModoVisao.Click += (s, e) =>
+            {
+                _modoPorDll = !_modoPorDll;
+                btnModoVisao.Text = _modoPorDll ? "Ver por Config (.cfg)" : "Ver por Mod (.dll)";
+                btnModoVisao.Invalidate();
+                AplicarFiltroEsquerda();
+            };
+
+            btnPastaBeta = CriarBtn("Pasta Beta...", new Point(774, 16), new Size(124, 30), Color.FromArgb(20, 25, 35), BorderCard);
+            btnPastaBeta.Click += async (s, e) =>
+            {
+                using (var dlg = new FolderBrowserDialog())
+                {
+                    dlg.Description = "Selecione a pasta do repositório local Beta (ex.: repo_mods_git_beta)";
+                    if (!string.IsNullOrEmpty(_pastaRepoBetaAtual) && Directory.Exists(_pastaRepoBetaAtual))
+                        dlg.SelectedPath = _pastaRepoBetaAtual;
+                    if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
+                    {
+                        _pastaRepoBetaAtual = dlg.SelectedPath.Trim();
+#if !STORE_BUILD
+                        ConfigLocksAdminService.SalvarPastaRepoBeta(_pastaRepoBetaAtual);
+#endif
+                        await CarregarLocalAsync();
+                    }
+                }
+            };
+
+            btnAtualizarGit = CriarBtn("↻ Recarregar Local", new Point(906, 16), new Size(158, 30), Color.FromArgb(16, 33, 50), AccentBlue);
+            btnAtualizarGit.Click += async (s, e) =>
+            {
+                if (_houveEdicao && MessageBox.Show(this, "Há alterações não salvas. Recarregar da pasta local?", "Recarregar", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                    return;
+                await CarregarLocalAsync();
+            };
+
+            pnlTopo.Controls.AddRange(new Control[] { btnModoVisao, btnPastaBeta, btnAtualizarGit });
+
+            lblCommitBeta = new Label
+            {
+                Location = new Point(16, 70), Size = new Size(1048, 20), ForeColor = Color.FromArgb(74, 222, 128),
+                Font = new Font("Consolas", 8.5F, FontStyle.Bold), AutoEllipsis = true, Text = "Lendo configs locais..."
+            };
+
+            var lblBusca = new Label { Text = "Filtrar arquivo:", Location = new Point(16, 98), AutoSize = true, ForeColor = Color.FromArgb(180, 190, 206), Font = new Font("Segoe UI", 8.25F) };
+            txtBusca = new TextBox
+            {
+                Location = new Point(100, 95), Size = new Size(134, 22),
+                BackColor = BgCard, ForeColor = Color.White, BorderStyle = BorderStyle.FixedSingle
+            };
+            txtBusca.TextChanged += (s, e) => AplicarFiltroEsquerda();
+
+            chkSoComRegras = new CheckBox
+            {
+                Text = "Só c/ regra", Location = new Point(242, 97), AutoSize = true,
+                ForeColor = Color.FromArgb(251, 191, 36), Font = new Font("Segoe UI", 8.25F)
+            };
+            chkSoComRegras.CheckedChanged += (s, e) => AplicarFiltroEsquerda();
+
+            int topCorpo = 124, altCorpo = 496;
+
+            gridEsquerda = CriarGrid(new Point(16, topCorpo), new Size(340, altCorpo), readOnly: true);
+            gridEsquerda.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Arquivo (.cfg local)", FillWeight = 62 });
+            gridEsquerda.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Regra", FillWeight = 38 });
+            gridEsquerda.SelectionChanged += (s, e) => { if (!_carregando) AoSelecionarItemEsquerda(); };
+
+            var cardDireita = new RoundedPanel
+            {
+                Location = new Point(368, 95), Size = new Size(696, altCorpo + 29),
+                FillColor = BgCard, BorderColor = BorderCard, CornerRadius = 8
+            };
+
+            lblArquivoSel = new Label
+            {
+                Location = new Point(12, 10), Size = new Size(440, 20), ForeColor = AccentBlue,
+                Font = new Font("Segoe UI", 9.25F, FontStyle.Bold), BackColor = Color.Transparent, AutoEllipsis = true
+            };
+
+            cmbCfgDaDll = new ComboBox
+            {
+                Location = new Point(460, 8), Size = new Size(224, 24), DropDownStyle = ComboBoxStyle.DropDownList,
+                BackColor = Color.FromArgb(14, 17, 24), ForeColor = Color.White, FlatStyle = FlatStyle.Flat, Visible = false
+            };
+            cmbCfgDaDll.SelectedIndexChanged += (s, e) => { if (!_carregando) ExibirArquivoCfg(ObterArquivoAtual()); };
+
+            btnArqNeutro = CriarBtn("Arquivo: Neutro", new Point(12, 36), new Size(194, 28), Color.FromArgb(36, 28, 16), AccentAmber);
+            btnArqNeutro.Click += (s, e) => DefinirModoArquivoInteiro(ModoTravaConfig.Neutro);
+
+            btnArqImutavel = CriarBtn("🔒 Bloquear Arq: Imutável", new Point(214, 36), new Size(226, 28), Color.FromArgb(42, 18, 24), AccentCrimson);
+            btnArqImutavel.Click += (s, e) => DefinirModoArquivoInteiro(ModoTravaConfig.Imutavel);
+
+            btnArqAdmin = CriarBtn("👑 Bloquear Arq: Admin", new Point(448, 36), new Size(236, 28), Color.FromArgb(16, 33, 50), AccentBlue);
+            btnArqAdmin.Click += (s, e) => DefinirModoArquivoInteiro(ModoTravaConfig.Admin);
+
+            var lblBuscaChave = new Label
+            {
+                Text = "Buscar chave neste config:",
+                Location = new Point(12, 74),
+                AutoSize = true,
+                ForeColor = Color.FromArgb(180, 190, 206),
+                BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold)
+            };
+            txtBuscaChave = new TextBox
+            {
+                Location = new Point(172, 71),
+                Size = new Size(512, 22),
+                BackColor = Color.FromArgb(13, 16, 22),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            txtBuscaChave.TextChanged += (s, e) => { if (!_preenchendoChaves) PreencherGridChaves(ObterArquivoAtual()); };
+
+            int topGrid = 100;
+            int altGrid = cardDireita.Height - topGrid - 108;
+            gridChaves = CriarGrid(new Point(12, topGrid), new Size(672, altGrid), readOnly: false);
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Neutro", FillWeight = 10 });
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Imutável", FillWeight = 11 });
+            gridChaves.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Admin", FillWeight = 9 });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Chave", FillWeight = 26, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Valor Local (Beta)", FillWeight = 20, ReadOnly = true });
+            gridChaves.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Efeito", FillWeight = 24, ReadOnly = true });
+
+            gridChaves.CurrentCellDirtyStateChanged += (s, e) =>
+            {
+                if (gridChaves.IsCurrentCellDirty && gridChaves.CurrentCell != null && gridChaves.CurrentCell.ColumnIndex <= 2)
+                    gridChaves.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            gridChaves.CellValueChanged += (s, e) =>
+            {
+                if (_preenchendoChaves || e.RowIndex < 0 || e.ColumnIndex > 2) return;
+                AoClicarModoChave(e.RowIndex, e.ColumnIndex);
+            };
+            gridChaves.SelectionChanged += (s, e) =>
+            {
+                if (gridChaves.CurrentRow != null) MostrarDetalhesChave(gridChaves.CurrentRow.Index);
+            };
+
+            rtbInfoChave = new RichTextBox
+            {
+                Location = new Point(12, topGrid + altGrid + 8), Size = new Size(672, 92),
+                ReadOnly = true, BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(11, 13, 18), ForeColor = Color.FromArgb(226, 232, 240), Font = new Font("Consolas", 8.5F)
+            };
+
+            cardDireita.Controls.AddRange(new Control[]
+            {
+                lblArquivoSel, cmbCfgDaDll, btnArqNeutro, btnArqImutavel, btnArqAdmin,
+                lblBuscaChave, txtBuscaChave, gridChaves, rtbInfoChave
+            });
+
+            lblResumoRodape = new Label
+            {
+                Location = new Point(16, 640), Size = new Size(710, 22),
+                ForeColor = Color.FromArgb(147, 197, 253), Font = new Font("Segoe UI", 8.75F, FontStyle.Bold), AutoEllipsis = true
+            };
+
+            btnCancelar = CriarBtn("Cancelar", new Point(740, 632), new Size(110, 36), Color.FromArgb(42, 18, 24), AccentCrimson);
+            btnCancelar.Click += (s, e) => Close();
+
+            btnSalvar = CriarBtn("✓ Salvar net_rules.dat", new Point(858, 632), new Size(206, 36), Color.FromArgb(15, 42, 28), AccentEmerald);
+            btnSalvar.Font = new Font("Segoe UI", 9.25F, FontStyle.Bold);
+            btnSalvar.Click += (s, e) => SalvarTudoEFechar();
+
+            Controls.AddRange(new Control[]
+            {
+                pnlTopo, lblCommitBeta, lblBusca, txtBusca, chkSoComRegras,
+                gridEsquerda, cardDireita, lblResumoRodape, btnCancelar, btnSalvar
+            });
+        }
+
+        private async Task CarregarLocalAsync()
+        {
+            if (_carregando) return;
+            _carregando = true;
+            AlternarControles(false);
+            gridEsquerda.Rows.Clear();
+            gridChaves.Rows.Clear();
+            rtbInfoChave.Clear();
+            _todosArquivos.Clear();
+            _todasDlls.Clear();
+            _chavesVisiveis.Clear();
+            _houveEdicao = false;
+            lblCommitBeta.ForeColor = Color.FromArgb(147, 197, 253);
+            lblCommitBeta.Text = "Lendo BepInEx\\config em: " + _pastaRepoBetaAtual + "...";
+
+            try
+            {
+                var regrasSalvas = ConfigLocksAdminService.CarregarRegras(_pastaJogo, fallbackGlobalAdmin: true);
+                List<string> dlls = null;
+                string headCurto = "";
+                int semCommit = 0;
+                int semPush = 0;
+                bool ehGit = false;
+
+                var carregados = await Task.Run(() => ConfigLocksAdminService.CarregarConfigsLocais(
+                    _pastaRepoBetaAtual, regrasSalvas, out dlls, out headCurto, out semCommit, out semPush, out ehGit));
+
+                _todosArquivos = carregados;
+                _qtdSemCommit = semCommit;
+                _commitsSemPush = semPush;
+                _todasDlls = ConfigLocksAdminService.AgruparConfigsPorDllGitBeta(dlls, _todosArquivos);
+                _regrasForaDoGit = regrasSalvas
+                    .Where(r => !_todosArquivos.Any(a => ConfigLocksAdminService.RegraPertenceAoArquivo(r, a)))
+                    .ToList();
+
+                if (!ehGit)
+                {
+                    lblCommitBeta.ForeColor = AccentAmber;
+                    lblCommitBeta.Text = $"Pasta local (sem .git): {_pastaRepoBetaAtual}  •  {_todosArquivos.Count} .cfg";
+                }
+                else if (semCommit > 0 || semPush > 0)
+                {
+                    lblCommitBeta.ForeColor = AccentAmber;
+                    string aviso = (semCommit > 0 ? $"⚠ {semCommit} .cfg editado(s)/novo(s) SEM COMMIT" : "")
+                        + (semCommit > 0 && semPush > 0 ? "  •  " : "")
+                        + (semPush > 0 ? $"{semPush} commit(s) SEM PUSH" : "");
+                    lblCommitBeta.Text = $"Repo Beta Local (HEAD {headCurto})  •  {aviso}  —  commite .cfg + net_rules.dat juntos!";
+                }
+                else
+                {
+                    lblCommitBeta.ForeColor = Color.FromArgb(74, 222, 128);
+                    lblCommitBeta.Text = $"✓ Repo Beta Local (HEAD {headCurto})  •  Configs 100% commitados e sincronizados ({_todosArquivos.Count} .cfg)";
+                }
+            }
+            catch (Exception ex) { lblResumoRodape.Text = "Erro ao ler pasta local: " + ex.Message; }
+            finally { _carregando = false; }
+
+            AplicarFiltroEsquerda();
+            AlternarControles(true);
+        }
+
+        private void AplicarFiltroEsquerda()
+        {
+            bool antes = _carregando;
+            _carregando = true;
+            try
+            {
+                string busca = (txtBusca.Text ?? "").Trim();
+                bool soRegras = chkSoComRegras.Checked;
+                gridEsquerda.Rows.Clear();
+
+                if (_modoPorDll)
+                {
+                    gridEsquerda.Columns[0].HeaderText = "Mod (.dll local Beta)";
+                    _dllsVisiveis = _todasDlls.Where(d =>
+                    {
+                        if (soRegras && !d.TemQualquerRegra) return false;
+                        if (busca.Length == 0) return true;
+                        return d.NomeDll.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               d.Configs.Any(c => c.CaminhoRelativoCfg.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0);
+                    }).ToList();
+
+                    for (int i = 0; i < _dllsVisiveis.Count; i++)
+                    {
+                        var d = _dllsVisiveis[i];
+                        bool temPendente = d.Configs.Any(c => !string.IsNullOrEmpty(c.StatusGit));
+                        string resumo = $"{d.Configs.Count} cfg" + (d.TemQualquerRegra ? " ★" : "") + (temPendente ? " [s/commit]" : "");
+                        gridEsquerda.Rows.Add(d.NomeDll, resumo);
+                        gridEsquerda.Rows[i].Cells[1].Style.ForeColor = temPendente ? AccentAmber : (d.TemQualquerRegra ? Color.FromArgb(251, 191, 36) : Color.FromArgb(148, 163, 184));
+                    }
+                }
+                else
+                {
+                    gridEsquerda.Columns[0].HeaderText = "Arquivo (.cfg local Beta)";
+                    _arquivosVisiveis = _todosArquivos.Where(a =>
+                    {
+                        if (soRegras && !a.TemQualquerRegra) return false;
+                        if (busca.Length == 0) return true;
+                        return a.CaminhoRelativoCfg.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               a.PluginGuid.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                               a.DllAssociada.IndexOf(busca, StringComparison.OrdinalIgnoreCase) >= 0;
+                    }).ToList();
+
+                    for (int i = 0; i < _arquivosVisiveis.Count; i++)
+                    {
+                        var arq = _arquivosVisiveis[i];
+                        string nomeExib = string.IsNullOrEmpty(arq.StatusGit)
+                            ? arq.CaminhoRelativoCfg
+                            : $"* {arq.CaminhoRelativoCfg} [{(arq.StatusGit == "NOVO" ? "NOVO" : "s/commit")}]";
+                        gridEsquerda.Rows.Add(nomeExib, ResumoArquivo(arq));
+                        if (!string.IsNullOrEmpty(arq.StatusGit))
+                            gridEsquerda.Rows[i].Cells[0].Style.ForeColor = AccentAmber;
+                        ColorirLinhaArquivo(i);
+                    }
+                }
+
+                if (gridEsquerda.Rows.Count > 0) gridEsquerda.Rows[0].Selected = true;
+            }
+            finally { _carregando = antes; }
+
+            AoSelecionarItemEsquerda();
+            AtualizarResumoRodape();
+        }
+===== FIM_EDICAO =====
+
+--- 6D. Atualizar ExibirArquivoCfg, AoClicarModoChave, AlternarControles, MostrarDetalhesChave e SalvarTudoEFechar para usar _chavesVisiveis + busca por chave ---
+
+===== LOCALIZAR =====
+        private void ExibirArquivoCfg(ArquivoCfgGitBeta arq)
+        {
+            if (arq == null)
+            {
+                lblArquivoSel.Text = "Nenhum arquivo selecionado";
+                gridChaves.Rows.Clear();
+                rtbInfoChave.Clear();
+                return;
+            }
+
+            string dllInfo = string.IsNullOrEmpty(arq.DllAssociada) ? "" : $" [{arq.DllAssociada}]";
+            lblArquivoSel.Text = $"{arq.CaminhoRelativoCfg}{dllInfo}";
+            AtualizarBotoesArquivo(arq);
+
+            _preenchendoChaves = true;
+            try
+            {
+                gridChaves.Rows.Clear();
+                foreach (var c in arq.Chaves)
+                {
+                    string rotulo = string.IsNullOrEmpty(c.Secao) ? c.Chave : $"[{c.Secao}] {c.Chave}";
+                    int r = gridChaves.Rows.Add(
+                        c.Modo == ModoTravaConfig.Neutro,
+                        c.Modo == ModoTravaConfig.Imutavel,
+                        c.Modo == ModoTravaConfig.Admin,
+                        rotulo, c.ValorGitBeta, TextoEfeito(c.Modo));
+                    ColorirLinhaChave(r, c.Modo);
+                }
+            }
+            finally { _preenchendoChaves = false; }
+
+            if (gridChaves.Rows.Count > 0) { gridChaves.Rows[0].Selected = true; MostrarDetalhesChave(0); }
+            else rtbInfoChave.Clear();
+        }
+
+        private void AoClicarModoChave(int rowIdx, int colIdx)
+        {
+            var arq = ObterArquivoAtual();
+            if (arq == null || rowIdx < 0 || rowIdx >= arq.Chaves.Count) return;
+
+            var c = arq.Chaves[rowIdx];
+            bool marcado = Convert.ToBoolean(gridChaves.Rows[rowIdx].Cells[colIdx].Value ?? false);
+            ModoTravaConfig novoModo = !marcado ? ModoTravaConfig.Neutro
+                : (colIdx == 1 ? ModoTravaConfig.Imutavel : (colIdx == 2 ? ModoTravaConfig.Admin : ModoTravaConfig.Neutro));
+
+            c.Modo = novoModo;
+            _houveEdicao = true;
+            arq.ModoArquivo = arq.Chaves.All(x => x.Modo == arq.Chaves[0].Modo) ? arq.Chaves[0].Modo : ModoTravaConfig.Neutro;
+
+            _preenchendoChaves = true;
+            try
+            {
+                gridChaves.Rows[rowIdx].Cells[0].Value = novoModo == ModoTravaConfig.Neutro;
+                gridChaves.Rows[rowIdx].Cells[1].Value = novoModo == ModoTravaConfig.Imutavel;
+                gridChaves.Rows[rowIdx].Cells[2].Value = novoModo == ModoTravaConfig.Admin;
+                gridChaves.Rows[rowIdx].Cells[5].Value = TextoEfeito(novoModo);
+                ColorirLinhaChave(rowIdx, novoModo);
+            }
+            finally { _preenchendoChaves = false; }
+
+            AtualizarBotoesArquivo(arq);
+            AtualizarLinhaAtualEsquerda();
+            MostrarDetalhesChave(rowIdx);
+            AtualizarResumoRodape();
+        }
+===== SUBSTITUIR_POR =====
+        private void ExibirArquivoCfg(ArquivoCfgGitBeta arq)
+        {
+            _preenchendoChaves = true;
+            try
+            {
+                if (txtBuscaChave != null && txtBuscaChave.Text.Length > 0)
+                    txtBuscaChave.Text = "";
+            }
+            finally { _preenchendoChaves = false; }
+
+            if (arq == null)
+            {
+                lblArquivoSel.Text = "Nenhum arquivo selecionado";
+                _chavesVisiveis.Clear();
+                gridChaves.Rows.Clear();
+                rtbInfoChave.Clear();
+                return;
+            }
+
+            string dllInfo = string.IsNullOrEmpty(arq.DllAssociada) ? "" : $" [{arq.DllAssociada}]";
+            string stInfo = string.IsNullOrEmpty(arq.StatusGit) ? "" : $"  ⚠ {arq.StatusGit} (s/ commit)";
+            lblArquivoSel.Text = $"{arq.CaminhoRelativoCfg}{dllInfo}{stInfo}";
+            lblArquivoSel.ForeColor = string.IsNullOrEmpty(arq.StatusGit) ? AccentBlue : AccentAmber;
+            AtualizarBotoesArquivo(arq);
+            PreencherGridChaves(arq);
+        }
+
+        private void PreencherGridChaves(ArquivoCfgGitBeta arq)
+        {
+            _preenchendoChaves = true;
+            try
+            {
+                gridChaves.Rows.Clear();
+                _chavesVisiveis.Clear();
+                if (arq == null) return;
+
+                string filtro = (txtBuscaChave != null ? txtBuscaChave.Text : "").Trim();
+                foreach (var c in arq.Chaves)
+                {
+                    if (filtro.Length > 0 &&
+                        c.Chave.IndexOf(filtro, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        c.Secao.IndexOf(filtro, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        c.ValorGitBeta.IndexOf(filtro, StringComparison.OrdinalIgnoreCase) < 0 &&
+                        c.Descricao.IndexOf(filtro, StringComparison.OrdinalIgnoreCase) < 0)
+                        continue;
+
+                    _chavesVisiveis.Add(c);
+                    string rotulo = string.IsNullOrEmpty(c.Secao) ? c.Chave : $"[{c.Secao}] {c.Chave}";
+                    bool difHead = arq.StatusGit == "MODIFICADO" && c.TemValorHeadGit &&
+                                   !string.Equals((c.ValorGitBeta ?? "").Trim(), (c.ValorHeadGit ?? "").Trim(), StringComparison.Ordinal);
+                    string valExib = difHead ? (c.ValorGitBeta + " *") : c.ValorGitBeta;
+
+                    int r = gridChaves.Rows.Add(
+                        c.Modo == ModoTravaConfig.Neutro,
+                        c.Modo == ModoTravaConfig.Imutavel,
+                        c.Modo == ModoTravaConfig.Admin,
+                        rotulo, valExib, TextoEfeito(c.Modo));
+                    ColorirLinhaChave(r, c.Modo);
+                    if (difHead) gridChaves.Rows[r].Cells[4].Style.ForeColor = AccentAmber;
+                }
+            }
+            finally { _preenchendoChaves = false; }
+
+            if (gridChaves.Rows.Count > 0) { gridChaves.Rows[0].Selected = true; MostrarDetalhesChave(0); }
+            else rtbInfoChave.Clear();
+        }
+
+        private void AoClicarModoChave(int rowIdx, int colIdx)
+        {
+            var arq = ObterArquivoAtual();
+            if (arq == null || rowIdx < 0 || rowIdx >= _chavesVisiveis.Count) return;
+
+            var c = _chavesVisiveis[rowIdx];
+            bool marcado = Convert.ToBoolean(gridChaves.Rows[rowIdx].Cells[colIdx].Value ?? false);
+            ModoTravaConfig novoModo = !marcado ? ModoTravaConfig.Neutro
+                : (colIdx == 1 ? ModoTravaConfig.Imutavel : (colIdx == 2 ? ModoTravaConfig.Admin : ModoTravaConfig.Neutro));
+
+            c.Modo = novoModo;
+            _houveEdicao = true;
+            arq.ModoArquivo = arq.Chaves.Count > 0 && arq.Chaves.All(x => x.Modo == arq.Chaves[0].Modo)
+                ? arq.Chaves[0].Modo
+                : ModoTravaConfig.Neutro;
+
+            _preenchendoChaves = true;
+            try
+            {
+                gridChaves.Rows[rowIdx].Cells[0].Value = novoModo == ModoTravaConfig.Neutro;
+                gridChaves.Rows[rowIdx].Cells[1].Value = novoModo == ModoTravaConfig.Imutavel;
+                gridChaves.Rows[rowIdx].Cells[2].Value = novoModo == ModoTravaConfig.Admin;
+                gridChaves.Rows[rowIdx].Cells[5].Value = TextoEfeito(novoModo);
+                ColorirLinhaChave(rowIdx, novoModo);
+            }
+            finally { _preenchendoChaves = false; }
+
+            AtualizarBotoesArquivo(arq);
+            AtualizarLinhaAtualEsquerda();
+            MostrarDetalhesChave(rowIdx);
+            AtualizarResumoRodape();
+        }
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+        private void AlternarControles(bool on)
+        {
+            btnModoVisao.Enabled = on; btnAtualizarGit.Enabled = on; txtBusca.Enabled = on; chkSoComRegras.Enabled = on;
+            bool tem = _todosArquivos.Count > 0;
+            btnArqNeutro.Enabled = on && tem; btnArqImutavel.Enabled = on && tem; btnArqAdmin.Enabled = on && tem;
+            btnSalvar.Enabled = on && tem;
+        }
+===== SUBSTITUIR_POR =====
+        private void AlternarControles(bool on)
+        {
+            btnModoVisao.Enabled = on; btnPastaBeta.Enabled = on; btnAtualizarGit.Enabled = on;
+            txtBusca.Enabled = on; txtBuscaChave.Enabled = on; chkSoComRegras.Enabled = on;
+            bool tem = _todosArquivos.Count > 0;
+            btnArqNeutro.Enabled = on && tem; btnArqImutavel.Enabled = on && tem; btnArqAdmin.Enabled = on && tem;
+            btnSalvar.Enabled = on && tem;
+        }
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+        private void MostrarDetalhesChave(int rowIdx)
+        {
+            var arq = ObterArquivoAtual();
+            if (arq == null || rowIdx < 0 || rowIdx >= arq.Chaves.Count) return;
+            var c = arq.Chaves[rowIdx];
+            rtbInfoChave.Clear();
+            Esc(rtbInfoChave, $"[{c.Secao}] {c.Chave}   ->   {TextoEfeito(c.Modo)}", AccentBlue);
+            if (!string.IsNullOrWhiteSpace(c.Descricao))
+                Esc(rtbInfoChave, "Descrição: " + c.Descricao.Replace("\r\n", " ").Replace("\n", " "), Color.FromArgb(203, 213, 225));
+            if (!string.IsNullOrWhiteSpace(c.ValorPadrao))
+                Esc(rtbInfoChave, "Padrão: " + c.ValorPadrao + (string.IsNullOrWhiteSpace(c.TipoOuAceitos) ? "" : "  |  " + c.TipoOuAceitos), Color.FromArgb(192, 132, 252));
+            Esc(rtbInfoChave, "GUID: " + (string.IsNullOrEmpty(arq.PluginGuid) ? "(sem GUID)" : arq.PluginGuid) + "   |   Valor Git Beta: " + c.ValorGitBeta, Color.FromArgb(226, 232, 240));
+        }
+===== SUBSTITUIR_POR =====
+        private void MostrarDetalhesChave(int rowIdx)
+        {
+            var arq = ObterArquivoAtual();
+            if (arq == null || rowIdx < 0 || rowIdx >= _chavesVisiveis.Count) return;
+            var c = _chavesVisiveis[rowIdx];
+            rtbInfoChave.Clear();
+            Esc(rtbInfoChave, $"[{c.Secao}] {c.Chave}   ->   {TextoEfeito(c.Modo)}", AccentBlue);
+            if (arq.StatusGit == "MODIFICADO" && c.TemValorHeadGit &&
+                !string.Equals((c.ValorGitBeta ?? "").Trim(), (c.ValorHeadGit ?? "").Trim(), StringComparison.Ordinal))
+            {
+                Esc(rtbInfoChave, $"⚠ SEM COMMIT — Local: {c.ValorGitBeta}   |   No HEAD commitado: {c.ValorHeadGit}", AccentAmber);
+            }
+            else if (arq.StatusGit == "NOVO")
+            {
+                Esc(rtbInfoChave, "★ ARQUIVO NOVO SEM COMMIT — commite o .cfg junto com o net_rules.dat no Beta.", AccentAmber);
+            }
+            if (!string.IsNullOrWhiteSpace(c.Descricao))
+                Esc(rtbInfoChave, "Descrição: " + c.Descricao.Replace("\r\n", " ").Replace("\n", " "), Color.FromArgb(203, 213, 225));
+            if (!string.IsNullOrWhiteSpace(c.ValorPadrao))
+                Esc(rtbInfoChave, "Padrão: " + c.ValorPadrao + (string.IsNullOrWhiteSpace(c.TipoOuAceitos) ? "" : "  |  " + c.TipoOuAceitos), Color.FromArgb(192, 132, 252));
+            Esc(rtbInfoChave, "GUID: " + (string.IsNullOrEmpty(arq.PluginGuid) ? "(sem GUID)" : arq.PluginGuid) + "   |   Valor Local: " + c.ValorGitBeta, Color.FromArgb(226, 232, 240));
+        }
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            int nImut = regrasFinais.Count(r => r.Modo == ModoTravaConfig.Imutavel);
+            int nAdm = regrasFinais.Count(r => r.Modo == ModoTravaConfig.Admin);
+            string extraGit = salvouNoGit ? " + gravado no repo Git Beta local!" : "";
+            _log?.Invoke("ADM", $"net_rules.dat assinado e salvo ({nImut} Imutável, {nAdm} Admin){extraGit}", Color.LightGreen);
+===== SUBSTITUIR_POR =====
+            int nImut = regrasFinais.Count(r => r.Modo == ModoTravaConfig.Imutavel);
+            int nAdm = regrasFinais.Count(r => r.Modo == ModoTravaConfig.Admin);
+            string extraGit = salvouNoGit ? " + gravado no repo Git Beta local!" : "";
+            _log?.Invoke("ADM", $"net_rules.dat assinado e salvo ({nImut} Imutável, {nAdm} Admin){extraGit}", Color.LightGreen);
+            if (_qtdSemCommit > 0 || _commitsSemPush > 0)
+                _log?.Invoke("AVISO", "Lembrete: existem .cfg sem commit ou commits sem push no Beta. Commite/envie os .cfg junto com o net_rules.dat antes de promover para o Estável.", Color.Gold);
+===== FIM_EDICAO =====
+
+===== LOCALIZAR =====
+            lblResumoRodape.Text = $"Git Beta: {_todosArquivos.Count} .cfg  •  {arqs} com regra  •  Imutável: {imut}  |  Admin: {adm}";
+===== SUBSTITUIR_POR =====
+            string extraPend = _qtdSemCommit > 0 ? $"  •  ⚠ {_qtdSemCommit} s/ commit" : "";
+            lblResumoRodape.Text = $"Local Beta: {_todosArquivos.Count} .cfg  •  {arqs} com regra  •  Imutável: {imut}  |  Admin: {adm}{extraPend}";
+===== FIM_EDICAO =====
+
+
+================================================================================
+VERIFICACAO FINAL (FAIL-FAST)
+================================================================================
+Apos aplicar todas as edicoes acima, NAO rode suites de testes e NAO entre em loop de correcao.
+Execute no maximo 1 build rapido de verificacao:
+  dotnet build RepoModManager.csproj -c Release --no-restore
+Se o build retornar erro, pare imediatamente e devolva o log bruto sem tentar corrigir.

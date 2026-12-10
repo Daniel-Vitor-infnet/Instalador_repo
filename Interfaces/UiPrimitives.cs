@@ -739,36 +739,54 @@ namespace RepoModManager
             string titulo = parts[0].Trim();
             string sub = parts.Length > 1 ? parts[1].Trim() : null;
 
+            var flagsBase = TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
             if (string.IsNullOrEmpty(sub))
             {
-                int inset = Math.Max(1, BorderThickness) + 2;
-                var textRect = new Rectangle(
+                int inset = Math.Max(2, (int)Math.Ceiling(borderW)) + 4;
+                var bounds = new Rectangle(
                     inset,
                     inset,
                     Math.Max(1, Width - inset * 2),
                     Math.Max(1, Height - inset * 2));
-                TextRenderer.DrawText(g, titulo, Font, textRect, titleColor,
-                    TextFormatFlags.HorizontalCenter |
-                    TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.WordBreak |
-                    TextFormatFlags.NoPrefix |
-                    TextFormatFlags.NoPadding);
+
+                Size medido = TextRenderer.MeasureText(g, titulo, Font, new Size(bounds.Width, int.MaxValue), flagsBase | TextFormatFlags.WordBreak);
+                if (medido.Height <= Font.Height + 4)
+                {
+                    TextRenderer.DrawText(g, titulo, Font, bounds, titleColor,
+                        flagsBase | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    int y = bounds.Top + Math.Max(0, (bounds.Height - medido.Height) / 2);
+                    var rectCentro = new Rectangle(bounds.Left, y, bounds.Width, Math.Min(bounds.Height, medido.Height));
+                    TextRenderer.DrawText(g, titulo, Font, rectCentro, titleColor, flagsBase | TextFormatFlags.WordBreak);
+                }
             }
             else
             {
-                int padX = (int)Math.Round(8 * sc);
-                int topPad = (int)Math.Round(((IsSelected && ShowActiveBadge) ? 28 : 10) * sc);
-                int titleH = (int)Math.Round(22 * sc);
-                var titleRect = new Rectangle(padX, topPad, Width - padX * 2, titleH);
-                var subRect = new Rectangle(padX, titleRect.Bottom + 1, Width - padX * 2, Math.Max(10, Height - titleRect.Bottom - (int)Math.Round(6 * sc)));
-
-                TextRenderer.DrawText(g, titulo, Font, titleRect, titleColor,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int padX = (int)Math.Round(10 * sc);
+                int topArea = (IsSelected && ShowActiveBadge) ? (int)Math.Round(24 * sc) : (int)Math.Round(6 * sc);
+                int botArea = (int)Math.Round(6 * sc);
+                int areaW = Math.Max(10, Width - padX * 2);
+                int areaH = Math.Max(10, Height - topArea - botArea);
+                int gap = (int)Math.Round(3 * sc);
 
                 using (var subFont = new Font("Segoe UI", 7.5F * sc, FontStyle.Regular))
                 {
+                    Size szTit = TextRenderer.MeasureText(g, titulo, Font, new Size(areaW, int.MaxValue), flagsBase | TextFormatFlags.SingleLine);
+                    Size szSub = TextRenderer.MeasureText(g, sub, subFont, new Size(areaW, int.MaxValue), flagsBase | TextFormatFlags.WordBreak);
+
+                    int totalH = szTit.Height + gap + szSub.Height;
+                    int startY = topArea + Math.Max(0, (areaH - totalH) / 2);
+
+                    var titleRect = new Rectangle(padX, startY, areaW, szTit.Height);
+                    var subRect = new Rectangle(padX, titleRect.Bottom + gap, areaW, Math.Max(10, Height - (titleRect.Bottom + gap) - botArea));
+
+                    TextRenderer.DrawText(g, titulo, Font, titleRect, titleColor,
+                        flagsBase | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
                     TextRenderer.DrawText(g, sub, subFont, subRect, subColor,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                        flagsBase | TextFormatFlags.Top | TextFormatFlags.WordBreak);
                 }
             }
         }
@@ -829,7 +847,7 @@ namespace RepoModManager
             if (_active)
             {
                 using (var p = BaseModManagerForm.CriarPathArredondado(pill, Math.Max(4, (int)Math.Round(7 * sc))))
-                using (var fill = new SolidBrush(Color.FromArgb(26, 24, 22)))
+                using (var fill = new SolidBrush(Color.FromArgb(30, 18, 22)))
                 using (var border = new Pen(Color.FromArgb(150, AccentColor), 1))
                 {
                     g.FillPath(fill, p);
