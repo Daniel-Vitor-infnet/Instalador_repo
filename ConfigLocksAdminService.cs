@@ -5,7 +5,6 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -33,6 +32,7 @@ namespace RepoModManager
         public string PluginNome { get; set; } = "";
         public string DllAssociada { get; set; } = "";
         public string StatusGit { get; set; } = ""; // "" = limpo | "MODIFICADO" | "NOVO"
+        public bool HeadCarregado { get; set; }
         public ModoTravaConfig ModoArquivo { get; set; } = ModoTravaConfig.Neutro;
         public List<ChaveCfgGitBeta> Chaves { get; set; } = new List<ChaveCfgGitBeta>();
 
@@ -100,14 +100,11 @@ namespace RepoModManager
 
             byte[] dados = NetRulesCodec.Encode(filtradas, AppConfig.ChaveAssinaturaSync);
 
-            // 1. Pasta do jogo
             string destinoJogo = RepoPaths.De(pastaJogo).NetRulesDat;
             GameStorageService.EscreverBytesSeguro(destinoJogo, dados);
 
-            // 2. Global no PC do Admin
             try { GameStorageService.EscreverBytesSeguro(AppConfig.CaminhoNetRulesGlobal, dados); } catch { }
 
-            // 3. Direto no repositorio Git Beta local (standalone .exe)
 #if !STORE_BUILD
             string pastaBeta = ObterPastaRepoBetaSalvaOuPadrao();
             if (!string.IsNullOrEmpty(pastaBeta) && Directory.Exists(Path.Combine(pastaBeta, ".git")))
@@ -124,28 +121,44 @@ namespace RepoModManager
 #if !STORE_BUILD
         public static string ObterPastaRepoBetaSalvaOuPadrao()
         {
-            try
-            {
-                if (File.Exists(AppConfig.CaminhoConfigRepoBetaLocal))
-                {
-                    string salvo = File.ReadAllText(AppConfig.CaminhoConfigRepoBetaLocal, Encoding.UTF8).Trim();
-                    if (!string.IsNullOrEmpty(salvo) && Directory.Exists(salvo))
-                        return salvo;
-                }
-            }
-            catch { }
+            string salvo = (AppSettingsStore.Load().LocalBetaRepoPath ?? "").Trim();
+            if (!string.IsNullOrEmpty(salvo) && Directory.Exists(salvo))
+                return salvo;
+
             return Directory.Exists(AppConfig.PastaRepoBetaPadrao) ? AppConfig.PastaRepoBetaPadrao : "";
         }
-#endif
 
-#if !STORE_BUILD
         public static void SalvarPastaRepoBeta(string pasta)
         {
+            if (string.IsNullOrWhiteSpace(pasta)) return;
+            AppSettingsStore.Update(s => s.LocalBetaRepoPath = pasta.Trim());
+        }
+
+        // #26: Carrega o valor do HEAD apenas sob demanda quando o ADM seleciona um .cfg modificado
+        public static void CarregarValoresHeadSobDemanda(string pastaBaseAlvo, ArquivoCfgGitBeta arq)
+        {
+            if (arq == null || arq.HeadCarregado || arq.StatusGit != "MODIFICADO")
+                return;
+
+            arq.HeadCarregado = true;
+            if (string.IsNullOrWhiteSpace(pastaBaseAlvo) || !Directory.Exists(Path.Combine(pastaBaseAlvo, ".git")))
+                return;
+
             try
             {
-                if (string.IsNullOrWhiteSpace(pasta)) return;
-                Directory.CreateDirectory(AppConfig.PastaDadosAppLocal);
-                File.WriteAllText(AppConfig.CaminhoConfigRepoBetaLocal, pasta.Trim(), AppConfig.Utf8SemBom);
+                var rShow = RepoPromotionService.ExecutarGit(pastaBaseAlvo, "show \"HEAD:" + arq.CaminhoRelativoRepo + "\"");
+                if (rShow.Sucesso && !string.IsNullOrEmpty(rShow.StdOut))
+                {
+                    var mapaHead = ExtrairMapaValoresSimples(rShow.StdOut);
+                    foreach (var ch in arq.Chaves)
+                    {
+                        if (mapaHead.TryGetValue(BepInExCfgHelper.MakeSectionKeyId(ch.Secao, ch.Chave), out string valH))
+                        {
+                            ch.ValorHeadGit = valH;
+                            ch.TemValorHeadGit = true;
+                        }
+                    }
+                }
             }
             catch { }
         }
@@ -170,10 +183,10 @@ namespace RepoModManager
             if (string.IsNullOrWhiteSpace(pastaBaseAlvo) || !Directory.Exists(pastaBaseAlvo))
                 return resultado;
 
-            string dirPlugins = Path.Combine(pastaBaseAlvo, AppConfig.PastaBepInEx, "plugins");
-            if (Directory.Exists(dirPlugins))
+            var p = RepoPaths.De(pastaBaseAlvo);
+            if (Directory.Exists(p.Plugins))
             {
-                foreach (string dll in Directory.GetFiles(dirPlugins, "*.dll", SearchOption.AllDirectories))
+                foreach (string dll in Directory.GetFiles(p.Plugins, "*.dll", SearchOption.AllDirectories))
                 {
                     string rel = GameStorageService.ObterCaminhoRelativo(pastaBaseAlvo, dll).Replace('\\', '/');
                     dllsLocais.Add(rel);
@@ -215,13 +228,12 @@ namespace RepoModManager
             }
 #endif
 
-            string dirConfig = Path.Combine(pastaBaseAlvo, AppConfig.PastaBepInEx, "config");
-            if (!Directory.Exists(dirConfig))
+            if (!Directory.Exists(p.Config))
                 return resultado;
 
-            foreach (string arqDisk in Directory.GetFiles(dirConfig, "*.cfg", SearchOption.AllDirectories))
+            foreach (string arqDisk in Directory.GetFiles(p.Config, "*.cfg", SearchOption.AllDirectories))
             {
-                string relCfg = GameStorageService.ObterCaminhoRelativo(dirConfig, arqDisk).Replace('\\', '/');
+                string relCfg = GameStorageService.ObterCaminhoRelativo(p.Config, arqDisk).Replace('\\', '/');
                 string relRepo = AppConfig.PastaBepInEx + "/config/" + relCfg;
                 string texto = "";
                 try { texto = File.ReadAllText(arqDisk, Encoding.UTF8); } catch { }
@@ -232,24 +244,6 @@ namespace RepoModManager
                 {
                     parsed.StatusGit = stGit;
                     qtdCfgsSemCommit++;
-#if !STORE_BUILD
-                    if (stGit == "MODIFICADO" && ehRepoGit)
-                    {
-                        var rShow = RepoPromotionService.ExecutarGit(pastaBaseAlvo, "show \"HEAD:" + relRepo + "\"");
-                        if (rShow.Sucesso && !string.IsNullOrEmpty(rShow.StdOut))
-                        {
-                            var mapaHead = ExtrairMapaValoresSimples(rShow.StdOut);
-                            foreach (var ch in parsed.Chaves)
-                            {
-                                if (mapaHead.TryGetValue(ch.Secao + "\u001F" + ch.Chave, out string valH))
-                                {
-                                    ch.ValorHeadGit = valH;
-                                    ch.TemValorHeadGit = true;
-                                }
-                            }
-                        }
-                    }
-#endif
                 }
 
                 resultado.Add(parsed);
@@ -314,18 +308,18 @@ namespace RepoModManager
         {
             chavesPreservadas = 0;
             if (string.IsNullOrEmpty(textoLocal) || regrasAdminChaves == null || regrasAdminChaves.Count == 0)
-                return LimparBom(textoRemoto);
+                return BepInExCfgHelper.StripBom(textoRemoto);
 
             var mapaLocal = ExtrairMapaValoresSimples(textoLocal);
-            string[] linhasRemotas = LimparBom(textoRemoto).Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-            var saida = new List<string>(linhasRemotas.Length);
+            var linhasRemotas = BepInExCfgHelper.SplitLines(textoRemoto);
+            var saida = new List<string>(linhasRemotas.Count);
             string secaoAtual = "";
 
             foreach (string linha in linhasRemotas)
             {
                 string trim = linha.Trim();
-                if (trim.Length == 0 || trim.StartsWith("#") || trim.StartsWith(";")) { saida.Add(linha); continue; }
-                if (trim.StartsWith("[") && trim.EndsWith("]")) { secaoAtual = trim.Substring(1, trim.Length - 2).Trim(); saida.Add(linha); continue; }
+                if (trim.Length == 0 || BepInExCfgHelper.IsCommentLine(trim)) { saida.Add(linha); continue; }
+                if (BepInExCfgHelper.IsSectionHeader(trim, out string secName)) { secaoAtual = secName; saida.Add(linha); continue; }
 
                 int eq = linha.IndexOf('=');
                 if (eq > 0)
@@ -335,7 +329,7 @@ namespace RepoModManager
                         string.Equals(r.Key, chave, StringComparison.OrdinalIgnoreCase) &&
                         (string.IsNullOrEmpty(r.Section) || r.Section == "*" || string.Equals(r.Section, secaoAtual, StringComparison.OrdinalIgnoreCase)));
 
-                    if (ehAdmin && mapaLocal.TryGetValue(secaoAtual + "\u001F" + chave, out string valLocal))
+                    if (ehAdmin && mapaLocal.TryGetValue(BepInExCfgHelper.MakeSectionKeyId(secaoAtual, chave), out string valLocal))
                     {
                         string prefixo = linha.Substring(0, eq).TrimEnd();
                         saida.Add(string.IsNullOrEmpty(valLocal) ? (prefixo + " =") : (prefixo + " = " + valLocal));
@@ -369,7 +363,8 @@ namespace RepoModManager
             return lista;
         }
 
-        // Para o usuário comum: aplica do Git apenas as chaves travadas (Imutavel/Admin) e preserva as chaves Neutras do disco.
+        // #04: Aplica do Git as chaves travadas (Imutavel/Admin), preserva as Neutras do jogador
+        //      E INSERE chaves travadas NOVAS que surgiram no Git na secao correta!
         public static string AplicarChavesTravadasPreservandoNeutras(
             string textoLocal,
             string textoRemoto,
@@ -378,18 +373,19 @@ namespace RepoModManager
         {
             chavesAplicadas = 0;
             if (string.IsNullOrEmpty(textoLocal) || regrasTravadasChaves == null || regrasTravadasChaves.Count == 0)
-                return LimparBom(textoLocal ?? textoRemoto ?? "");
+                return BepInExCfgHelper.StripBom(textoLocal ?? textoRemoto ?? "");
 
             var mapaRemoto = ExtrairMapaValoresSimples(textoRemoto);
-            string[] linhasLocais = LimparBom(textoLocal).Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-            var saida = new List<string>(linhasLocais.Length);
+            var linhasLocais = BepInExCfgHelper.SplitLines(textoLocal);
+            var saida = new List<string>(linhasLocais.Count + 8);
+            var tratadas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string secaoAtual = "";
 
             foreach (string linha in linhasLocais)
             {
                 string trim = linha.Trim();
-                if (trim.Length == 0 || trim.StartsWith("#") || trim.StartsWith(";")) { saida.Add(linha); continue; }
-                if (trim.StartsWith("[") && trim.EndsWith("]")) { secaoAtual = trim.Substring(1, trim.Length - 2).Trim(); saida.Add(linha); continue; }
+                if (trim.Length == 0 || BepInExCfgHelper.IsCommentLine(trim)) { saida.Add(linha); continue; }
+                if (BepInExCfgHelper.IsSectionHeader(trim, out string secName)) { secaoAtual = secName; saida.Add(linha); continue; }
 
                 int eq = linha.IndexOf('=');
                 if (eq > 0)
@@ -399,20 +395,116 @@ namespace RepoModManager
                         string.Equals(r.Key, chave, StringComparison.OrdinalIgnoreCase) &&
                         (string.IsNullOrEmpty(r.Section) || r.Section == "*" || string.Equals(r.Section, secaoAtual, StringComparison.OrdinalIgnoreCase)));
 
-                    if (ehTravada && mapaRemoto.TryGetValue(secaoAtual + "\u001F" + chave, out string valRemoto))
+                    string id = BepInExCfgHelper.MakeSectionKeyId(secaoAtual, chave);
+                    if (ehTravada && mapaRemoto.TryGetValue(id, out string valRemoto))
                     {
                         string prefixo = linha.Substring(0, eq).TrimEnd();
                         saida.Add(string.IsNullOrEmpty(valRemoto) ? (prefixo + " =") : (prefixo + " = " + valRemoto));
+                        tratadas.Add(id);
                         chavesAplicadas++;
                         continue;
                     }
                 }
                 saida.Add(linha);
             }
+
+            // Insere chaves travadas NOVAS do Git que ainda nao existiam no .cfg local do jogador
+            foreach (var kv in mapaRemoto)
+            {
+                if (tratadas.Contains(kv.Key))
+                    continue;
+
+                int sep = kv.Key.IndexOf('\u001F');
+                if (sep < 0) continue;
+                string secRem = kv.Key.Substring(0, sep);
+                string keyRem = kv.Key.Substring(sep + 1);
+
+                bool ehTravada = regrasTravadasChaves.Any(r =>
+                    string.Equals(r.Key, keyRem, StringComparison.OrdinalIgnoreCase) &&
+                    (string.IsNullOrEmpty(r.Section) || r.Section == "*" || string.Equals(r.Section, secRem, StringComparison.OrdinalIgnoreCase)));
+
+                if (ehTravada)
+                {
+                    BepInExCfgHelper.InsertKeyInSection(saida, secRem, keyRem, kv.Value);
+                    chavesAplicadas++;
+                }
+            }
+
             return string.Join(Environment.NewLine, saida);
         }
 
-        // Associa cada .cfg do Git Beta a sua .dll mais provavel da arvore do Git Beta (zero acesso local)
+        // #05: Ao trocar Estavel <-> Beta (Beta Tester), copia APENAS chaves Neutras do canal anterior
+        //      para nunca vazar configuracoes Imutavel/Admin de um canal para o outro.
+        public static int CopiarSomenteChavesNeutrasEntreCanais(
+            string pastaOrigem,
+            string pastaDestino,
+            List<RegraTravaConfig> regrasDestino)
+        {
+            if (string.IsNullOrEmpty(pastaOrigem) || string.IsNullOrEmpty(pastaDestino))
+                return 0;
+
+            string dirOrig = RepoPaths.De(pastaOrigem).Config;
+            string dirDest = RepoPaths.De(pastaDestino).Config;
+            if (!Directory.Exists(dirOrig))
+                return 0;
+
+            Directory.CreateDirectory(dirDest);
+            var regras = regrasDestino ?? new List<RegraTravaConfig>();
+            int arquivosAtualizados = 0;
+
+            foreach (string arqOrig in Directory.GetFiles(dirOrig, "*.*", SearchOption.AllDirectories))
+            {
+                string relDentro = GameStorageService.ObterCaminhoRelativo(dirOrig, arqOrig).Replace('\\', '/');
+                string relRepo = AppConfig.PastaBepInEx + "/config/" + relDentro;
+                string arqDest = Path.Combine(dirDest, relDentro.Replace('/', Path.DirectorySeparatorChar));
+
+                if (ArquivoInteiroTravadoParaUsuario(relRepo, regras))
+                    continue;
+
+                bool ehCfg = relDentro.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase);
+                if (!File.Exists(arqDest) || !ehCfg)
+                {
+                    if (!File.Exists(arqDest))
+                    {
+                        GameStorageService.CopiarArquivoSeguro(arqOrig, arqDest);
+                        arquivosAtualizados++;
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    var mapaOrig = ExtrairMapaValoresSimples(File.ReadAllText(arqOrig, Encoding.UTF8));
+                    var linhasDest = BepInExCfgHelper.SplitLines(File.ReadAllText(arqDest, Encoding.UTF8));
+                    bool mudou = false;
+
+                    foreach (var kv in mapaOrig)
+                    {
+                        int sep = kv.Key.IndexOf('\u001F');
+                        if (sep < 0) continue;
+                        string sec = kv.Key.Substring(0, sep);
+                        string key = kv.Key.Substring(sep + 1);
+
+                        if (ObterModoEfetivoChave(relRepo, sec, key, regras) != ModoTravaConfig.Neutro)
+                            continue;
+
+                        if (BepInExCfgHelper.SetOrInsertKey(linhasDest, sec, key, kv.Value, insertIfMissing: false))
+                            mudou = true;
+                    }
+
+                    if (mudou)
+                    {
+                        GameStorageService.EscreverTextoSeguro(arqDest, string.Join(Environment.NewLine, linhasDest) + Environment.NewLine);
+                        DiskHashCache.InvalidarArquivo(arqDest);
+                        arquivosAtualizados++;
+                    }
+                }
+                catch { }
+            }
+
+            return arquivosAtualizados;
+        }
+
         public static List<ModDllAgrupadoGitBeta> AgruparConfigsPorDllGitBeta(
             List<string> dllsGitBeta,
             List<ArquivoCfgGitBeta> configs)
@@ -532,7 +624,7 @@ namespace RepoModManager
                 arq.PluginNome = "BepInEx Core";
             }
 
-            string[] linhas = LimparBom(conteudo ?? "").Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
+            var linhas = BepInExCfgHelper.SplitLines(conteudo ?? "");
             string secaoAtual = "";
             var descLinhas = new List<string>();
             var metaLinhas = new List<string>();
@@ -555,14 +647,14 @@ namespace RepoModManager
                     continue;
                 }
 
-                if (trim.StartsWith("[") && trim.EndsWith("]"))
+                if (BepInExCfgHelper.IsSectionHeader(trim, out string secName))
                 {
-                    secaoAtual = trim.Substring(1, trim.Length - 2).Trim();
+                    secaoAtual = secName;
                     descLinhas.Clear(); metaLinhas.Clear(); defaultVal = "";
                     continue;
                 }
 
-                if (trim.StartsWith("#") || trim.StartsWith(";"))
+                if (BepInExCfgHelper.IsCommentLine(trim))
                 {
                     string txt = trim.Substring(1).Trim();
                     if (txt.StartsWith("Default value:", StringComparison.OrdinalIgnoreCase))
@@ -659,29 +751,12 @@ namespace RepoModManager
         }
 
         public static Dictionary<string, string> ExtrairMapaValoresSimples(string conteudo)
-        {
-            var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            string[] linhas = LimparBom(conteudo).Replace("\r\n", "\n").Replace("\r", "\n").Split('\n');
-            string secaoAtual = "";
-
-            foreach (string linha in linhas)
-            {
-                string trim = linha.Trim();
-                if (trim.Length == 0 || trim.StartsWith("#") || trim.StartsWith(";")) continue;
-                if (trim.StartsWith("[") && trim.EndsWith("]")) { secaoAtual = trim.Substring(1, trim.Length - 2).Trim(); continue; }
-                int eq = linha.IndexOf('=');
-                if (eq > 0) mapa[secaoAtual + "\u001F" + linha.Substring(0, eq).Trim()] = linha.Substring(eq + 1).Trim();
-            }
-            return mapa;
-        }
-
-        private static string LimparBom(string s)
-            => (!string.IsNullOrEmpty(s) && s[0] == '\uFEFF') ? s.Substring(1) : (s ?? "");
+            => BepInExCfgHelper.ExtractValueMap(conteudo);
     }
 
 #if !STORE_BUILD
     // =========================================================================
-    // EDITOR VISUAL: REPO BETA LOCAL + BUSCA POR CHAVE NO CONFIG ATUAL + AVISO GIT
+    // EDITOR VISUAL: REPO BETA LOCAL + BUSCA POR CHAVE + GIT SHOW SOB DEMANDA (#26)
     // =========================================================================
     internal sealed class FormGerenciarTravasConfig : Form
     {
@@ -711,7 +786,7 @@ namespace RepoModManager
         private DataGridView gridChaves;
         private RichTextBox rtbInfoChave;
 
-        private bool _modoPorDll; // false = Por Config (.cfg) | true = Por Mod (.dll)
+        private bool _modoPorDll;
         private List<RegraTravaConfig> _regrasForaDoGit = new List<RegraTravaConfig>();
         private List<ArquivoCfgGitBeta> _todosArquivos = new List<ArquivoCfgGitBeta>();
         private List<ArquivoCfgGitBeta> _arquivosVisiveis = new List<ArquivoCfgGitBeta>();
@@ -728,9 +803,7 @@ namespace RepoModManager
         {
             _pastaJogo = pastaJogo;
             _log = aoLog;
-#if !STORE_BUILD
             _pastaRepoBetaAtual = ConfigLocksAdminService.ObterPastaRepoBetaSalvaOuPadrao();
-#endif
             if (string.IsNullOrEmpty(_pastaRepoBetaAtual))
                 _pastaRepoBetaAtual = _pastaJogo;
 
@@ -787,9 +860,7 @@ namespace RepoModManager
                     if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
                     {
                         _pastaRepoBetaAtual = dlg.SelectedPath.Trim();
-#if !STORE_BUILD
                         ConfigLocksAdminService.SalvarPastaRepoBeta(_pastaRepoBetaAtual);
-#endif
                         await CarregarLocalAsync();
                     }
                 }
@@ -1123,6 +1194,10 @@ namespace RepoModManager
                 rtbInfoChave.Clear();
                 return;
             }
+
+            // #26: Carrega diff do HEAD sob demanda apenas ao clicar no arquivo modificado
+            if (arq.StatusGit == "MODIFICADO" && !arq.HeadCarregado)
+                ConfigLocksAdminService.CarregarValoresHeadSobDemanda(_pastaRepoBetaAtual, arq);
 
             string dllInfo = string.IsNullOrEmpty(arq.DllAssociada) ? "" : $" [{arq.DllAssociada}]";
             string stInfo = string.IsNullOrEmpty(arq.StatusGit) ? "" : $"  ⚠ {arq.StatusGit} (s/ commit)";

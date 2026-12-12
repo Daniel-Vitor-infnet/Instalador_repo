@@ -1,33 +1,36 @@
-# RepoModManager — Builds Standalone (.exe) e Microsoft Store (MSIX)
+# RepoModManager v20 — Builds Standalone (.exe) e Microsoft Store (MSIX)
 
-Este projeto usa um único código-fonte para gerar duas versões do instalador:
+Este projeto usa uma única base de código (`.NET Framework 4.8` + WinForms, sem dependências externas) para gerar duas distribuições:
 
-- **Versão Original (.exe Standalone):** distribuída via GitHub, com auto-updater próprio e ferramentas locais de Git (ADM).
-- **Versão Microsoft Store (.msix):** empacotada e assinada pela própria Microsoft para eliminar os bloqueios do navegador, SmartScreen e Smart App Control no Windows 10/11.
+- **Versão Original (`.exe` Standalone):** distribuída via GitHub, com auto-updater próprio e o painel completo de Administração (Host + Git local).
+- **Versão Microsoft Store (`.msix`):** empacotada e assinada pela própria Microsoft para eliminar alertas do navegador, SmartScreen e Smart App Control no Windows 10/11.
 
-## Por que existe a regra `STORE_BUILD`?
+## Por que existe a diretiva `STORE_BUILD`?
 
 A Microsoft Store proíbe que aplicativos publicados na loja:
 
 - Baixem e substituam o próprio executável (`.exe`) fora da loja;
-- Tentem gravar ou renomear arquivos dentro da pasta de instalação do aplicativo (`WindowsApps`, que é somente leitura);
-- Executem ferramentas locais de desenvolvimento (como `git.exe` em caminhos fixos) sem necessidade para o usuário final.
+- Gravem ou renomeiem arquivos dentro da pasta de instalação do aplicativo (`WindowsApps`, somente leitura);
+- Exponham ou executem fluxos locais de desenvolvimento/administração (como `git.exe` em repositórios locais) desnecessários para o jogador final.
 
-Para respeitar essas regras sem duplicar o projeto, o código usa a diretiva de compilação condicional `#if STORE_BUILD`:
+Para cumprir integralmente essas regras sem duplicar o projeto, o `.csproj` define `STORE_BUILD` e exclui da compilação da Store os serviços exclusivos de Administração (`RepoPromotionService.cs`, `ChannelMigrationService.cs`, `PublicoAdminService.cs` e `PackIntegrityAuditor.cs`).
+
+## Matriz de Funcionalidades (v20.0.0)
 
 | Funcionalidade | Versão Original (`.exe`) | Versão Microsoft Store (`STORE_BUILD`) |
 | :--- | :--- | :--- |
-| Baixar / Atualizar mods direto do GitHub | Ativo | Ativo |
-| Habilitar / Desabilitar mods e Modo Público (ADM) | Ativo | Ativo |
-| Login ADM / Beta e troca Estável ↔ Beta | Ativo | Ativo |
-| Perfil Gráfico Global (Batata / Desempenho / Original / Qualidade) | Ativo | Ativo |
-| Print da janela do instalador direto para o Ctrl+V (Win 10/11) | Ativo | Ativo |
-| Envio de Logs, Analisador de Logs e `estado.txt` | Ativo | Ativo |
-| Atualizar Launcher (auto-update do `.exe`) | Ativo | Código removido do binário (botão exibe aviso `"Apenas versão original exe"`; updates vêm pela Store) |
-| Promover Beta → Estável (Git local) | Ativo | Código removido do binário (botão exibe aviso `"Apenas versão original exe"`) |
-| Ignorar trava do launcher (ADM) | Ativo | Desativado (não existe trava de launcher na Store) |
+| Baixar / Atualizar mods do GitHub (motor paralelo `SyncEngine` + Preview "O que mudou" + Cancelar) | Ativo | Ativo |
+| Aba *Todos os Mods* por arquivo carregável (`.dll`, `.repobundle`, `.hhh`) + catálogo híbrido Thunderstore | Ativo | Ativo |
+| Card de Versões no Início (Local + Git Estável + Git Beta) + Tirar Print (Ctrl+V) | Ativo | Ativo |
+| Diagnóstico e Reparo Rápido (1 clique) | Ativo | Ativo |
+| Login Beta Tester e troca Estável ↔ Beta (com retorno inteligente ao Estável) | Ativo | Ativo |
+| Perfil Gráfico Global (`Batata` / `Desempenho` / `Original` / `Qualidade`) | Ativo | Ativo |
+| Envio manual de logs (`NoobLog`, Log do App, `estado.txt`) e toggle de Logs de Diagnóstico | Ativo | Ativo |
+| Atualizar Launcher (auto-update do `.exe`) | Ativo | Removido do binário (botão abre atualizações da Microsoft Store) |
+| Login Administrador (ADM / Host), aba *Administração* e *Analisador de Logs* | Ativo | Removido / bloqueado (exclusivo do `.exe` standalone) |
+| Modo Público (`Publico.txt` / `[SomentePublico]`), Travas de Config (`net_rules.dat`), Whitelist do Host, Migração 3 Etapas, Auditoria de Pack e Promoção Beta → Estável (Git) | Ativo | Excluídos da compilação no `.csproj` |
 
-> **Importante:** Tudo o que está dentro de `#if !STORE_BUILD` é descartado pelo compilador antes de gerar o executável da Store. O visual da interface permanece idêntico nas duas versões.
+> **Importante:** Tudo o que está protegido por `#if !STORE_BUILD` ou excluído via `<Compile Remove=... Condition="'$(StoreBuild)' == 'true'" />` nem sequer entra no executável da Microsoft Store.
 
 ## Como compilar as duas versões
 
@@ -57,8 +60,8 @@ Isso compila a build `STORE_BUILD` em uma pasta isolada (sem sobrescrever o `.ex
 
 ## Notas para Certificação (Partner Center)
 
-Ao enviar o pacote `.msix` na Microsoft Store, informe nas **Notas para certificação**:
+Ao enviar o pacote `.msixupload` na Microsoft Store, informe nas **Notas para certificação**:
 
-- O aplicativo é um gerenciador de mods para o jogo R.E.P.O. que sincroniza arquivos de mods e configurações escolhidos pelo usuário na pasta local do jogo (Steam).
-- A permissão `runFullTrust` é necessária exclusivamente para ler e gravar arquivos na pasta de instalação do jogo selecionada pelo usuário.
-- O aplicativo não realiza auto-atualização do próprio executável (todas as atualizações do app são distribuídas pela Microsoft Store).
+- O aplicativo é um gerenciador de mods gratuito para o jogo *R.E.P.O.* (Steam) que sincroniza mods e configurações públicos a partir dos repositórios do projeto no GitHub e exibe informações públicas dos mods consultando a API somente-leitura do Thunderstore (`thunderstore.io`).
+- A permissão `runFullTrust` é necessária exclusivamente para localizar a instalação do jogo na Steam e gerenciar arquivos de mods/configurações dentro da pasta do jogo selecionada pelo usuário.
+- O aplicativo não realiza auto-atualização do próprio executável (todas as atualizações do app são distribuídas pela Microsoft Store) e não inclui ferramentas administrativas ou chamadas ao `git.exe` na build da loja.

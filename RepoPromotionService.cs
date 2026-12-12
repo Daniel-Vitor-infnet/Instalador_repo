@@ -37,32 +37,17 @@ namespace RepoModManager
     {
         public static string ObterPastaRepoEstavelSalvaOuPadrao()
         {
-            try
-            {
-                if (File.Exists(AppConfig.CaminhoConfigRepoEstavelLocal))
-                {
-                    string salvo = File.ReadAllText(AppConfig.CaminhoConfigRepoEstavelLocal, Encoding.UTF8).Trim();
-                    if (!string.IsNullOrEmpty(salvo) && Directory.Exists(salvo))
-                        return salvo;
-                }
-            }
-            catch { }
+            string salvo = (AppSettingsStore.Load().LocalStableRepoPath ?? "").Trim();
+            if (!string.IsNullOrEmpty(salvo) && Directory.Exists(salvo))
+                return salvo;
 
-            if (Directory.Exists(AppConfig.PastaRepoEstavelPadrao))
-                return AppConfig.PastaRepoEstavelPadrao;
-
-            return "";
+            return Directory.Exists(AppConfig.PastaRepoEstavelPadrao) ? AppConfig.PastaRepoEstavelPadrao : "";
         }
 
         public static void SalvarPastaRepoEstavel(string pasta)
         {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(pasta)) return;
-                Directory.CreateDirectory(AppConfig.PastaDadosAppLocal);
-                File.WriteAllText(AppConfig.CaminhoConfigRepoEstavelLocal, pasta.Trim(), AppConfig.Utf8SemBom);
-            }
-            catch { }
+            if (string.IsNullOrWhiteSpace(pasta)) return;
+            AppSettingsStore.Update(s => s.LocalStableRepoPath = pasta.Trim());
         }
 
         public static bool ValidarPastaRepoEstavel(string pasta, out string erro, out string remoteUrl)
@@ -147,6 +132,7 @@ namespace RepoModManager
                 AppConfig.PastaBepInEx + "/" + AppConfig.PastaAdmin,
                 AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.PastaAdmin,
                 AppConfig.PastaModsPrivados,
+                AppConfig.PastaModsDesativados,
                 AppConfig.PastaNossoOff,
                 AppConfig.PastaNossoOffLegado,
                 AppConfig.PastaBackupEstavel,
@@ -167,6 +153,7 @@ namespace RepoModManager
             string[] arquivosExatos =
             {
                 ns + AppConfig.ArquivoEstado,
+                ns + AppConfig.ArquivoModsDesativados,
                 ns + AppConfig.ArquivoManifesto,
                 ns + AppConfig.ArquivoManifestoGrandesLocal,
                 ns + AppConfig.ArquivoSyncAssinado,

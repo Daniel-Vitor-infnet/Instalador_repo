@@ -19,6 +19,7 @@ namespace RepoModManager
         public int SchemaVersion { get; set; } = 1;
         public List<string> BaseCleanPlugins { get; set; } = new List<string>();
         public List<string> ManagedNoobFiles { get; set; } = new List<string>();
+        public List<string> LoadableExtensions { get; set; } = new List<string>();
         public Dictionary<string, PerfilGraficoManifesto> GraphicProfiles { get; set; } =
             new Dictionary<string, PerfilGraficoManifesto>(StringComparer.OrdinalIgnoreCase);
     }
@@ -32,15 +33,24 @@ namespace RepoModManager
 
         public const string RelativoPackManifest = "BepInEx/NoobSupremo/pack_manifest.json";
 
+        public static readonly string[] ExtensoesCarregaveisPadrao =
+        {
+            ".dll",
+            ".repobundle",
+            ".hhh"
+        };
+
         public static PackManifest CriarPadrao()
         {
             var m = new PackManifest
             {
-                SchemaVersion = 1,
+                SchemaVersion = 2,
                 BaseCleanPlugins = new List<string>(AppConfig.PluginsMantidosNaBase),
+                LoadableExtensions = new List<string>(ExtensoesCarregaveisPadrao),
                 ManagedNoobFiles = new List<string>
                 {
                     RelativoPackManifest,
+                    AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.ArquivoCatalogoMods,
                     AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.ArquivoNetRules,
                     AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.PastaNoobLog + "/" + AppConfig.ArquivoLogsConfig,
                     AppConfig.PastaBepInEx + "/" + AppConfig.PastaNoobSupremo + "/" + AppConfig.PastaNoobPerforme + "/" + AppConfig.ArquivoNoobPerformeConfig,
@@ -135,6 +145,12 @@ namespace RepoModManager
                 var basePlugins = LerListaStrings(root, "baseCleanPlugins");
                 m.BaseCleanPlugins = basePlugins.Count > 0 ? basePlugins : padrao.BaseCleanPlugins;
 
+                var loadableExts = LerListaStrings(root, "loadableExtensions")
+                    .Select(e => e.StartsWith(".") ? e.ToLowerInvariant() : ("." + e.ToLowerInvariant()))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                m.LoadableExtensions = loadableExts.Count > 0 ? loadableExts : padrao.LoadableExtensions;
+
                 var managed = LerListaStrings(root, "managedNoobFiles")
                     .Select(s => s.Replace('\\', '/').TrimStart('/'))
                     .Where(s => !string.IsNullOrEmpty(s))
@@ -189,6 +205,25 @@ namespace RepoModManager
                 return true;
 
             return false;
+        }
+
+        public static HashSet<string> ObterExtensoesModsCarregaveis(string pastaBase)
+        {
+            var m = Carregar(pastaBase);
+            var list = (m.LoadableExtensions != null && m.LoadableExtensions.Count > 0)
+                ? m.LoadableExtensions
+                : new List<string>(ExtensoesCarregaveisPadrao);
+            return new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
+        }
+
+        public static bool EhArquivoModCarregavel(string caminhoArquivo, string pastaBase = null)
+        {
+            if (string.IsNullOrWhiteSpace(caminhoArquivo))
+                return false;
+            string ext = Path.GetExtension(caminhoArquivo);
+            if (string.IsNullOrEmpty(ext))
+                return false;
+            return ObterExtensoesModsCarregaveis(pastaBase).Contains(ext);
         }
 
         public static string[] ObterPastasCompostasGrafico(string pastaBase, ModoGrafico modo)

@@ -1,15 +1,13 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Net;
-using System.Net.Cache;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -54,9 +52,7 @@ namespace RepoModManager
 
         public static string CaminhoManifestoGrandesLocal(string pastaBase)
         {
-            return Path.Combine(
-                SyncConfigService.CaminhoPastaNoobSupremo(pastaBase),
-                AppConfig.ArquivoManifestoGrandesLocal);
+            return RepoPaths.De(pastaBase).LargeManifestoTxt;
         }
 
         // ============================================================
@@ -65,9 +61,9 @@ namespace RepoModManager
         public static async Task<ResultadoManifestoGrandes> ObterManifestoRemotoAsync(
             string commitSha,
             string repo,
-            string largeFilesJsonSha)
+            string largeFilesJsonSha,
+            CancellationToken ct = default(CancellationToken))
         {
-            // Repositório sem large_files.json -> válido e vazio (0 requisições)
             if (string.IsNullOrEmpty(largeFilesJsonSha))
                 return new ResultadoManifestoGrandes { Sucesso = true };
 
@@ -76,8 +72,7 @@ namespace RepoModManager
 
             try
             {
-                string json = null;
-
+                string json;
                 if (File.Exists(caminhoCache))
                 {
                     json = File.ReadAllText(caminhoCache, Encoding.UTF8);
@@ -87,7 +82,8 @@ namespace RepoModManager
                     byte[] bytes = await GitHubService.BaixarArquivoRawAsync(
                         commitSha,
                         AppConfig.ArquivoManifestoGrandes,
-                        nomeRepo);
+                        nomeRepo,
+                        ct).ConfigureAwait(false);
                     json = Encoding.UTF8.GetString(bytes);
 
                     try
@@ -106,6 +102,7 @@ namespace RepoModManager
                     Arquivos = mapa
                 };
             }
+            catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
                 return new ResultadoManifestoGrandes
@@ -254,31 +251,48 @@ namespace RepoModManager
             GameStorageService.EscreverTextoSeguro(caminho, string.Join(Environment.NewLine, linhas) + Environment.NewLine);
         }
 
+        /// <summary>
+        /// Coleta o GitBlobSha1 de qualquer .dll vinda do large_files.json presente no disco
+        /// para garantir que ela entre no net_sync.dat e seja aceita pelo NoobCheck (#29).
+        /// </summary>
+        public static Dictionary<string, string> ColetarDllsGrandesDoManifestoLocal(string pastaBase)
+        {
+            var resultado = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(pastaBase))
+                return resultado;
+
+            var local = LerManifestoLocal(pastaBase);
+            foreach (var par in local)
+            {
+                string norm = NormalizarCaminhoGraficoGrande(par.Key);
+                if (!norm.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string disco = SyncConfigService.ResolverCaminhoAdminNoDisco(pastaBase, norm, out _);
+                if (!File.Exists(disco))
+                    disco = SyncConfigService.ResolverCaminhoComDesativados(pastaBase, norm, out _);
+
+                if (File.Exists(disco))
+                {
+                    string sha1 = DiskHashCache.CalcularGitBlobSha1(disco);
+                    if (!string.IsNullOrEmpty(sha1))
+                        resultado[norm] = sha1;
+                }
+            }
+
+            return resultado;
+        }
+
         // ============================================================
-        // 3. DIFF E CONTAGEM DE DIVERGÊNCIAS (SEM RELER 200MB TODA HORA)
+        // 3. DIFF E CONTAGEM DE DIVERGÊNCIAS
         // ============================================================
         public static int ContarDivergenciasNoDisco(
             string pastaJogo,
             Dictionary<string, InfoArquivoGrande> arquivosAlvo,
             bool modoAdmin)
         {
-            if (string.IsNullOrEmpty(pastaJogo))
-                return -1;
-
-            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
-            string pastaBase;
-
-            bool raizAtiva = GameStorageService.RaizTemNossoModpackIntegro(pastaJogo) ||
-                             (modoAdmin &&
-                              Directory.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx)) &&
-                              !GameStorageService.RaizEhApenasBaseVazia(pastaJogo) &&
-                              !GameStorageService.RaizTemApenasPastaAdmin(pastaJogo));
-
-            if (raizAtiva)
-                pastaBase = pastaJogo;
-            else if (GameStorageService.GavetaTemNossoModpack(gavetaOff))
-                pastaBase = gavetaOff;
-            else
+            string pastaBase = WorkspaceStateDetector.ResolverPastaBaseDoCanalAtivo(pastaJogo, modoAdmin);
+            if (string.IsNullOrEmpty(pastaBase))
                 return -1;
 
             var plano = CalcularPlanoSync(pastaBase, arquivosAlvo, modoAdmin);
@@ -318,7 +332,6 @@ namespace RepoModManager
                     continue;
                 }
 
-                // Atalho rápido: se SHA-256 + tamanho + timestamp batem com o último sync verificado, não re-hasheia o arquivo inteiro
                 if (local.TryGetValue(info.Path, out var reg) &&
                     string.Equals(reg.Sha256, info.Sha256, StringComparison.OrdinalIgnoreCase) &&
                     reg.Size == fi.Length &&
@@ -328,7 +341,6 @@ namespace RepoModManager
                     continue;
                 }
 
-                // Verificação real em streaming (baixo uso de RAM)
                 string shaDisco = CalcularSha256Streaming(caminhoDisco);
                 if (string.IsNullOrEmpty(info.Sha256) ||
                     string.Equals(shaDisco, info.Sha256, StringComparison.OrdinalIgnoreCase))
@@ -364,7 +376,8 @@ namespace RepoModManager
             string pastaJogo,
             InfoArquivoGrande info,
             bool modoAdmin,
-            Action<int, long, long> aoProgresso)
+            Action<int, long, long> aoProgresso,
+            CancellationToken ct = default(CancellationToken))
         {
             string destinoFinal = ResolverDestinoGravacao(pastaJogo, info.Path, modoAdmin);
             string dir = Path.GetDirectoryName(destinoFinal);
@@ -379,10 +392,17 @@ namespace RepoModManager
 
             try
             {
-                await BaixarArquivoComBytesAsync(info.Url, tempPath, aoProgresso);
+                await HttpDownloadService.DownloadFileAsync(
+                    info.Url,
+                    tempPath,
+                    p => aoProgresso?.Invoke(p.Percent, p.BytesReceived, p.TotalBytes),
+                    idleTimeoutSeconds: 60,
+                    maxRetries: 3,
+                    cancellationToken: ct).ConfigureAwait(false);
 
                 await Task.Run(() =>
                 {
+                    ct.ThrowIfCancellationRequested();
                     var fi = new FileInfo(tempPath);
                     if (info.Size > 0 && fi.Length != info.Size)
                         throw new IOException($"Tamanho divergente em '{info.Path}' (esperado {info.Size} bytes, baixado {fi.Length} bytes).");
@@ -395,7 +415,8 @@ namespace RepoModManager
                     }
 
                     GameStorageService.MoverArquivoSeguro(tempPath, destinoFinal);
-                });
+                    DiskHashCache.InvalidarArquivo(destinoFinal);
+                }, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -419,18 +440,14 @@ namespace RepoModManager
             if (File.Exists(caminhoDisco))
             {
                 GameStorageService.ExcluirArquivoSeguro(caminhoDisco);
+                DiskHashCache.InvalidarArquivo(caminhoDisco);
                 aoLog?.Invoke("DEL", "Arquivo grande removido conforme repositório: " + caminhoRelativo);
             }
         }
 
-        // ============================================================
-        // AUXILIARES
-        // ============================================================
         private static string NormalizarCaminhoGraficoGrande(string caminhoRelativo)
         {
             string norm = caminhoRelativo.Replace('\\', '/');
-            // Se o large_files.json apontar para BepInEx/plugins/grafico/Desempenho/... ou Qualidade/...,
-            // redireciona a origem para BepInEx/grafico/<Perfil>/... para nunca misturar os dois em plugins
             string prefixoPluginsGraf = AppConfig.PastaBepInEx + "/plugins/" + GraficoService.PastaGrafico + "/";
             if (norm.StartsWith(prefixoPluginsGraf, StringComparison.OrdinalIgnoreCase))
             {
@@ -449,14 +466,14 @@ namespace RepoModManager
             string norm = NormalizarCaminhoGraficoGrande(caminhoRelativo);
             return modoAdmin
                 ? SyncConfigService.ResolverCaminhoAdminNoDisco(pastaBase, norm, out _)
-                : SyncConfigService.CombinarCaminhoRelativo(pastaBase, norm);
+                : SyncConfigService.ResolverCaminhoComDesativados(pastaBase, norm, out _);
         }
 
         private static string ResolverDestinoGravacao(string pastaJogo, string caminhoRelativo, bool modoAdmin)
         {
             string norm = NormalizarCaminhoGraficoGrande(caminhoRelativo);
             if (!modoAdmin)
-                return SyncConfigService.CombinarCaminhoRelativo(pastaJogo, norm);
+                return SyncConfigService.ResolverCaminhoComDesativados(pastaJogo, norm, out _);
 
             string destinoFinal = SyncConfigService.ResolverCaminhoAdminNoDisco(pastaJogo, norm, out bool estavaEmPrivado);
 
@@ -471,8 +488,7 @@ namespace RepoModManager
                     string relDentroPlugins = norm.Substring((AppConfig.PastaBepInEx + "/plugins/").Length);
                     if (!SyncConfigService.ArquivoConfirmadoParaPublico(relDentroPlugins, secoes.Plugins))
                         destinoFinal = Path.Combine(
-                            SyncConfigService.CaminhoPastaModsPrivados(pastaJogo),
-                            "plugins",
+                            RepoPaths.De(pastaJogo).ModsPrivadosPlugins,
                             relDentroPlugins.Replace('/', Path.DirectorySeparatorChar));
                 }
                 else if (SyncConfigService.EhItemPastaPatchers(norm))
@@ -480,54 +496,13 @@ namespace RepoModManager
                     string relDentroPatchers = norm.Substring((AppConfig.PastaBepInEx + "/patchers/").Length);
                     if (!SyncConfigService.ArquivoConfirmadoParaPublico(relDentroPatchers, secoes.Patchers))
                         destinoFinal = Path.Combine(
-                            SyncConfigService.CaminhoPastaModsPrivados(pastaJogo),
-                            "patchers",
+                            RepoPaths.De(pastaJogo).ModsPrivadosPatchers,
                             relDentroPatchers.Replace('/', Path.DirectorySeparatorChar));
                 }
             }
 #endif
 
             return destinoFinal;
-        }
-
-        private static async Task BaixarArquivoComBytesAsync(
-            string url,
-            string destino,
-            Action<int, long, long> aoProgresso)
-        {
-            var tcs = new TaskCompletionSource<bool>();
-
-            using (var client = new WebClient
-            {
-                Encoding = Encoding.UTF8,
-                CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore)
-            })
-            {
-                client.Headers.Add("User-Agent", "RepoModManager/" + AppConfig.VersaoApp);
-                var cronometro = Stopwatch.StartNew();
-
-                client.DownloadProgressChanged += (s, e) =>
-                {
-                    if (cronometro.ElapsedMilliseconds < 250 && e.ProgressPercentage < 100)
-                        return;
-                    cronometro.Restart();
-
-                    int pct = e.TotalBytesToReceive > 0
-                        ? Math.Min(100, (int)Math.Round((e.BytesReceived * 100.0) / e.TotalBytesToReceive))
-                        : 0;
-                    aoProgresso?.Invoke(pct, e.BytesReceived, e.TotalBytesToReceive);
-                };
-
-                client.DownloadFileCompleted += (s, e) =>
-                {
-                    if (e.Error != null) tcs.TrySetException(e.Error);
-                    else if (e.Cancelled) tcs.TrySetCanceled();
-                    else tcs.TrySetResult(true);
-                };
-
-                client.DownloadFileAsync(new Uri(url), destino);
-                await tcs.Task;
-            }
         }
 
         private static string CalcularSha256Streaming(string caminhoArquivo)

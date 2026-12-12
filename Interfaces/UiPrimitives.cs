@@ -191,7 +191,6 @@ namespace RepoModManager
                         return true;
                     }
 
-                    // Recorta exatamente a moldura visível (barra de título + área do app), removendo a sombra invisível do Win10/11
                     Point clientOrigem = PointToScreen(Point.Empty);
                     int dxClient = clientOrigem.X - winRect.Left;
                     int dyClient = clientOrigem.Y - winRect.Top;
@@ -341,12 +340,10 @@ namespace RepoModManager
 
             if (area.Height <= 768)
             {
-                // Mantem 1.0x em 1360x720 / 1366x768 se couber; encolhe apenas se a tela for menor
                 fator = (area.Width >= baseW && area.Height >= baseH) ? 1.0f : Math.Min(1.0f, maxFatorTela);
             }
             else
             {
-                // Escala suavemente para 1080p (~1.19x), 2K (~1.55x) e 4K (teto 1.70x)
                 float alvo = Math.Min((area.Width * 0.74f) / baseW, (area.Height * 0.78f) / baseH);
                 fator = Math.Min(alvo, Math.Min(1.70f, maxFatorTela));
             }
@@ -360,7 +357,6 @@ namespace RepoModManager
                 return;
             }
 
-            // Salva fontes proprias e anchors antes de alterar tamanhos (evita dupla escala)
             var fontesProprias = new System.Collections.Generic.List<Tuple<Control, Font>>();
             var anchorsSalvos = new System.Collections.Generic.List<Tuple<Control, AnchorStyles>>();
             ColetarFontesEAnchors(this, fontesProprias, anchorsSalvos);
@@ -368,7 +364,6 @@ namespace RepoModManager
             SuspenderLayoutRecursivo(this);
             try
             {
-                // Zera anchors temporariamente para o WinForms nao esticar controles durante o resize do Form
                 foreach (var par in anchorsSalvos)
                     par.Item1.Anchor = AnchorStyles.Top | AnchorStyles.Left;
 
@@ -386,7 +381,6 @@ namespace RepoModManager
                     ctrl.Font = new Font(f.FontFamily, f.Size * fator, f.Style);
                 }
 
-                // Restaura anchors originais ja com todos os tamanhos escalados corretamente
                 foreach (var par in anchorsSalvos)
                     par.Item1.Anchor = par.Item2;
             }
@@ -436,7 +430,6 @@ namespace RepoModManager
             {
                 if (filho.Dock == DockStyle.Top || filho.Dock == DockStyle.Bottom)
                 {
-                    // Mantem linhas finas (1-3px) nitidas e escala barras/paineis normalmente
                     filho.Height = filho.Height <= 3 ? filho.Height : Math.Max(1, Esc(filho.Height));
                 }
                 else if (filho.Dock == DockStyle.Left || filho.Dock == DockStyle.Right)
@@ -523,7 +516,7 @@ namespace RepoModManager
         }
         public int BorderThickness { get; set; } = 1;
         public bool ShowCornerBrackets { get; set; }
-        public Color BracketColor { get; set; } = Color.FromArgb(239, 68, 68);
+        public Color BracketColor { get; set; } = Color.FromArgb(34, 197, 94);
         public bool ShowScanlines { get; set; }
 
         public RoundedPanel()
@@ -811,8 +804,8 @@ namespace RepoModManager
             set { if (_active != value) { _active = value; Invalidate(); } }
         }
 
-        public Color AccentColor { get; set; } = Color.FromArgb(59, 130, 246);
-        public string TagDotText { get; set; } = "";
+        public Color AccentColor { get; set; } = Color.FromArgb(34, 197, 94);
+        public Color ActiveFillColor { get; set; } = Color.FromArgb(14, 34, 22);
         public float UiScale { get; set; } = 1f;
 
         public SidebarNavItem()
@@ -847,7 +840,7 @@ namespace RepoModManager
             if (_active)
             {
                 using (var p = BaseModManagerForm.CriarPathArredondado(pill, Math.Max(4, (int)Math.Round(7 * sc))))
-                using (var fill = new SolidBrush(Color.FromArgb(30, 18, 22)))
+                using (var fill = new SolidBrush(ActiveFillColor))
                 using (var border = new Pen(Color.FromArgb(150, AccentColor), 1))
                 {
                     g.FillPath(fill, p);
@@ -887,7 +880,6 @@ namespace RepoModManager
         }
     }
 
-    // Spinner circular animado GDI+ para deixar óbvio que o app está trabalhando
     public sealed class AnimatedSpinnerControl : Control
     {
         private readonly Timer _timer;
@@ -957,7 +949,6 @@ namespace RepoModManager
         }
     }
 
-    // Barra de progresso larga e de alto contraste com % no centro e animação Marquee
     public sealed class ModernProgressBar : Control
     {
         private readonly Timer _marqueeTimer;
@@ -967,8 +958,8 @@ namespace RepoModManager
 
         public Color TrackColor { get; set; } = Color.FromArgb(12, 14, 18);
         public Color BorderColor { get; set; } = Color.FromArgb(52, 58, 70);
-        public Color FillColor { get; set; } = Color.FromArgb(220, 38, 38);
-        public Color FillAccentColor { get; set; } = Color.FromArgb(248, 113, 113);
+        public Color FillColor { get; set; } = Color.FromArgb(22, 163, 74);
+        public Color FillAccentColor { get; set; } = Color.FromArgb(74, 222, 128);
         public float UiScale { get; set; } = 1f;
 
         public int Value
@@ -1079,12 +1070,13 @@ namespace RepoModManager
         Alert
     }
 
-    // Cabeça vetorial do personagem do R.E.P.O. (Semibot) em GDI+ leve (segue o cursor, respira e reage ao humor)
+    // #20: Timer pausa automaticamente quando minimizado, sem foco ou com o jogo rodando (zero CPU em segundo plano)
     public sealed class RepoSemibotControl : Control
     {
         private readonly Timer _animTimer;
         private bool _blinking;
         private bool _hover;
+        private bool _externalPaused;
         private int _tickCount;
         private int _nextBlinkTick = 55;
         private int _blinkEndTick;
@@ -1093,12 +1085,24 @@ namespace RepoModManager
         private float _targetLookX;
         private float _targetLookY;
 
-        public Color BodyTopColor { get; set; } = Color.FromArgb(248, 113, 113);
-        public Color BodyBottomColor { get; set; } = Color.FromArgb(153, 27, 27);
-        public Color RingAccentColor { get; set; } = Color.FromArgb(239, 68, 68);
+        public Color BodyTopColor { get; set; } = Color.FromArgb(74, 222, 128);
+        public Color BodyBottomColor { get; set; } = Color.FromArgb(21, 128, 61);
+        public Color RingAccentColor { get; set; } = Color.FromArgb(34, 197, 94);
         public bool ShowAdminCrown { get; set; }
         public bool IsBusy { get; set; }
         public SemibotMood Mood { get; set; } = SemibotMood.Normal;
+
+        public bool ExternalPaused
+        {
+            get => _externalPaused;
+            set
+            {
+                if (_externalPaused == value) return;
+                _externalPaused = value;
+                if (_externalPaused) _animTimer.Stop();
+                else if (Visible && !IsDisposed) _animTimer.Start();
+            }
+        }
 
         public RepoSemibotControl()
         {
@@ -1121,7 +1125,12 @@ namespace RepoModManager
 
         private void OnAnimTick(object sender, EventArgs e)
         {
-            if (!Visible || IsDisposed) return;
+            if (_externalPaused || !Visible || IsDisposed) return;
+
+            Form top = FindForm();
+            if (top != null && top.WindowState == FormWindowState.Minimized)
+                return;
+
             _tickCount++;
 
             if (_blinking && _tickCount >= _blinkEndTick)
@@ -1135,7 +1144,6 @@ namespace RepoModManager
                 _blinkEndTick = _tickCount + 3;
             }
 
-            // Rastreia suavemente a posição do mouse na janela
             try
             {
                 if (IsHandleCreated)
@@ -1202,7 +1210,6 @@ namespace RepoModManager
                 ? Color.FromArgb(244, 63, 94)
                 : (Mood == SemibotMood.Success ? Color.FromArgb(16, 185, 129) : RingAccentColor);
 
-            // 1. Halo circular discreto + arco tático segmentado
             float ringR = unit * 0.45f;
             var ringRect = new RectangleF(cx - ringR, h * 0.54f - ringR, ringR * 2f, ringR * 2f);
             using (var glowBrush = new SolidBrush(Color.FromArgb(_hover ? 40 : 24, ringCol)))
@@ -1215,14 +1222,12 @@ namespace RepoModManager
                 g.DrawArc(ringPen, ringRect, 35f + spin, 110f);
             }
 
-            // 2. Pescoço metálico pequeno na base
             float neckW = unit * 0.24f;
             float neckH = unit * 0.10f;
             var neckRect = new RectangleF(cx - neckW * 0.5f, cy + unit * 0.29f, neckW, neckH);
             using (var neckBrush = new SolidBrush(Color.FromArgb(46, 54, 68)))
                 g.FillRectangle(neckBrush, neckRect);
 
-            // 3. Parafusos laterais da articulação da mandíbula
             float boltR = unit * 0.055f;
             float jawY = cy + unit * 0.14f;
             float headW = unit * 0.62f;
@@ -1232,7 +1237,6 @@ namespace RepoModManager
                 g.FillEllipse(boltBrush, cx + headW * 0.5f - boltR * 1.4f, jawY - boltR, boltR * 2f, boltR * 2f);
             }
 
-            // 4. Cabeça principal (cápsula superior + mandíbula inferior do Semibot)
             float headTop = cy - unit * 0.34f;
             float upperH = unit * 0.48f;
             float lowerH = unit * 0.17f;
@@ -1241,7 +1245,6 @@ namespace RepoModManager
             var upperRect = new Rectangle((int)Math.Round(cx - headW * 0.5f), (int)Math.Round(headTop), (int)Math.Round(headW), (int)Math.Round(upperH));
             var lowerRect = new Rectangle((int)Math.Round(cx - headW * 0.44f), (int)Math.Round(jawY + unit * 0.035f + jawOpen), (int)Math.Round(headW * 0.88f), (int)Math.Round(lowerH));
 
-            // Fenda escura da boca entre crânio e mandíbula
             using (var mouthBrush = new SolidBrush(Color.FromArgb(14, 17, 22)))
                 g.FillRectangle(mouthBrush, cx - headW * 0.46f, jawY - unit * 0.01f, headW * 0.92f, unit * 0.07f + jawOpen);
 
@@ -1264,7 +1267,6 @@ namespace RepoModManager
                     g.FillEllipse(sheenBrush, upperRect.X + headW * 0.14f, upperRect.Y + upperH * 0.10f, headW * 0.28f, upperH * 0.16f);
             }
 
-            // 5. Indicador discreto de ADM no topo da cabeça (mini antena/LED dourado)
             if (ShowAdminCrown)
             {
                 float ledR = unit * 0.055f;
@@ -1274,7 +1276,6 @@ namespace RepoModManager
                     g.FillEllipse(ledBrush, cx - ledR, headTop - unit * 0.08f - ledR * 1.4f, ledR * 2f, ledR * 2f);
             }
 
-            // 6. Olhos grandes característicos do R.E.P.O.
             float eyeY = headTop + upperH * 0.54f;
             float eyeSpacing = headW * 0.25f;
             float eyeRLeft = unit * (_hover ? 0.115f : 0.105f);
@@ -1299,7 +1300,6 @@ namespace RepoModManager
 
             if (Mood == SemibotMood.Success)
             {
-                // Olhos felizes em arco ^ ^
                 using (var happyPen = new Pen(Color.FromArgb(18, 22, 30), Math.Max(2.2f, unit * 0.04f)))
                 {
                     happyPen.StartCap = LineCap.Round;
@@ -1327,7 +1327,6 @@ namespace RepoModManager
             using (var glintBrush = new SolidBrush(Color.White))
                 g.FillEllipse(glintBrush, px - pupilR * 0.45f, py - pupilR * 0.55f, glintR * 2f, glintR * 2f);
 
-            // Sobrancelha inclinada no modo Alert
             if (Mood == SemibotMood.Alert)
             {
                 using (var browPen = new Pen(Color.FromArgb(24, 28, 36), Math.Max(1.8f, unit * 0.032f)))

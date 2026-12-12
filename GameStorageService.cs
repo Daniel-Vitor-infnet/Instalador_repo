@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Runtime;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -20,12 +19,9 @@ namespace RepoModManager
         // ============================================================
         public static string EncontrarPastaRepo()
         {
-            if (File.Exists(AppConfig.CaminhoConfigLocal))
-            {
-                string salvo = File.ReadAllText(AppConfig.CaminhoConfigLocal, Encoding.UTF8).Trim();
-                if (!string.IsNullOrEmpty(salvo) && File.Exists(Path.Combine(salvo, "REPO.exe")))
-                    return salvo;
-            }
+            string salvo = (AppSettingsStore.Load().GamePath ?? "").Trim();
+            if (!string.IsNullOrEmpty(salvo) && File.Exists(Path.Combine(salvo, "REPO.exe")))
+                return salvo;
 
             var bibliotecas = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -117,12 +113,8 @@ namespace RepoModManager
 
         public static void SalvarCaminhoLocal(string pasta)
         {
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(AppConfig.CaminhoConfigLocal));
-                File.WriteAllText(AppConfig.CaminhoConfigLocal, pasta, AppConfig.Utf8SemBom);
-            }
-            catch { }
+            if (string.IsNullOrWhiteSpace(pasta)) return;
+            AppSettingsStore.Update(s => s.GamePath = pasta.Trim());
         }
 
         // ============================================================
@@ -181,6 +173,7 @@ namespace RepoModManager
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                         LimparAtributosArquivo(destinoCompleto);
                         entry.ExtractToFile(destinoCompleto, true);
+                        DiskHashCache.InvalidarArquivo(destinoCompleto);
                     }
                 }
             }
@@ -195,7 +188,7 @@ namespace RepoModManager
             GuardarModsDoAmigoSeExistirem(pastaJogo, aoAvisoBackup);
             RemoverArquivosDeModDaRaiz(pastaJogo);
 
-            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
+            string gavetaOff = RepoPaths.De(pastaJogo).GavetaOff;
             MoverItensDeMod(gavetaOff, pastaJogo);
             RemoverPastaSeVazia(gavetaOff);
         }
@@ -212,53 +205,48 @@ namespace RepoModManager
                     CopiarArquivoSeguro(src, Path.Combine(destinoRaiz, arq));
             }
 
-            string bepOrigem = Path.Combine(origemPack, AppConfig.PastaBepInEx);
-            string bepDestino = Path.Combine(destinoRaiz, AppConfig.PastaBepInEx);
-            Directory.CreateDirectory(bepDestino);
+            var pOrig = RepoPaths.De(origemPack);
+            var pDest = RepoPaths.De(destinoRaiz);
+            Directory.CreateDirectory(pDest.BepInEx);
 
-            string coreOrigem = Path.Combine(bepOrigem, "core");
+            string coreOrigem = Path.Combine(pOrig.BepInEx, "core");
             if (Directory.Exists(coreOrigem))
-                CopiarDiretorioRecursivo(coreOrigem, Path.Combine(bepDestino, "core"));
+                CopiarDiretorioRecursivo(coreOrigem, Path.Combine(pDest.BepInEx, "core"));
 
-            string configOrigem = Path.Combine(bepOrigem, "config");
-            string configDestino = Path.Combine(bepDestino, "config");
-            Directory.CreateDirectory(configDestino);
-            if (Directory.Exists(configOrigem))
+            Directory.CreateDirectory(pDest.Config);
+            if (Directory.Exists(pOrig.Config))
             {
-                foreach (string cfg in Directory.GetFiles(configOrigem))
+                foreach (string cfg in Directory.GetFiles(pOrig.Config))
                 {
                     string nome = Path.GetFileName(cfg);
                     if (nome.Equals("BepInEx.cfg", StringComparison.OrdinalIgnoreCase) ||
                         NomePertenceAosMantidosNaBase(nome, origemPack))
                     {
-                        CopiarArquivoSeguro(cfg, Path.Combine(configDestino, nome));
+                        CopiarArquivoSeguro(cfg, Path.Combine(pDest.Config, nome));
                     }
                 }
             }
 
-            string pluginsOrigem = Path.Combine(bepOrigem, "plugins");
-            string pluginsDestino = Path.Combine(bepDestino, "plugins");
-            Directory.CreateDirectory(pluginsDestino);
-
-            if (Directory.Exists(pluginsOrigem))
+            Directory.CreateDirectory(pDest.Plugins);
+            if (Directory.Exists(pOrig.Plugins))
             {
-                foreach (string arquivo in Directory.GetFiles(pluginsOrigem))
+                foreach (string arquivo in Directory.GetFiles(pOrig.Plugins))
                 {
                     string nome = Path.GetFileName(arquivo);
                     if (NomePertenceAosMantidosNaBase(nome, origemPack))
                     {
-                        CopiarArquivoSeguro(arquivo, Path.Combine(pluginsDestino, nome));
+                        CopiarArquivoSeguro(arquivo, Path.Combine(pDest.Plugins, nome));
                         if (nome.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && nomesUnicos.Add(nome))
                             pluginsCopiados.Add(nome);
                     }
                 }
 
-                foreach (string subPasta in Directory.GetDirectories(pluginsOrigem))
+                foreach (string subPasta in Directory.GetDirectories(pOrig.Plugins))
                 {
                     string nomePasta = Path.GetFileName(subPasta);
                     if (NomePertenceAosMantidosNaBase(nomePasta, origemPack))
                     {
-                        CopiarDiretorioRecursivo(subPasta, Path.Combine(pluginsDestino, nomePasta));
+                        CopiarDiretorioRecursivo(subPasta, Path.Combine(pDest.Plugins, nomePasta));
                         foreach (string dll in Directory.GetFiles(subPasta, "*.dll", SearchOption.AllDirectories))
                         {
                             string nomeDll = Path.GetFileName(dll);
@@ -273,8 +261,8 @@ namespace RepoModManager
                             string nome = Path.GetFileName(arquivo);
                             if (NomePertenceAosMantidosNaBase(nome, origemPack))
                             {
-                                string relativo = ObterCaminhoRelativo(pluginsOrigem, arquivo);
-                                string destinoArq = Path.Combine(pluginsDestino, relativo);
+                                string relativo = ObterCaminhoRelativo(pOrig.Plugins, arquivo);
+                                string destinoArq = Path.Combine(pDest.Plugins, relativo);
                                 Directory.CreateDirectory(Path.GetDirectoryName(destinoArq));
                                 CopiarArquivoSeguro(arquivo, destinoArq);
 
@@ -308,34 +296,23 @@ namespace RepoModManager
         }
 
         public static bool RaizTemMarcadorNosso(string pastaJogo)
-        {
-            if (string.IsNullOrEmpty(pastaJogo)) return false;
-            return EstadoLocalService.Ler(pastaJogo).ModpackAtivo;
-        }
+            => !string.IsNullOrEmpty(pastaJogo) && EstadoLocalService.Ler(pastaJogo).ModpackAtivo;
 
         public static bool RaizTemNossoModpackIntegro(string pastaJogo)
-        {
-            return RaizTemMarcadorNosso(pastaJogo) && File.Exists(Path.Combine(pastaJogo, "winhttp.dll"));
-        }
+            => RaizTemMarcadorNosso(pastaJogo) && File.Exists(Path.Combine(pastaJogo, "winhttp.dll"));
 
         public static bool RaizEhBeta(string pastaJogo)
-        {
-            if (string.IsNullOrEmpty(pastaJogo)) return false;
-            return EstadoLocalService.Ler(pastaJogo).EhBeta;
-        }
+            => !string.IsNullOrEmpty(pastaJogo) && EstadoLocalService.Ler(pastaJogo).EhBeta;
 
         public static bool GavetaTemMarcadorBeta(string pastaGaveta)
-        {
-            if (string.IsNullOrEmpty(pastaGaveta) || !Directory.Exists(pastaGaveta)) return false;
-            return EstadoLocalService.Ler(pastaGaveta).EhBeta;
-        }
+            => !string.IsNullOrEmpty(pastaGaveta) && Directory.Exists(pastaGaveta) && EstadoLocalService.Ler(pastaGaveta).EhBeta;
 
         public static bool CanalAtualEhBeta(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return false;
             if (RaizEhBeta(pastaJogo)) return true;
 
-            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
+            string gavetaOff = RepoPaths.De(pastaJogo).GavetaOff;
             if (!RaizTemMarcadorNosso(pastaJogo) && GavetaTemMarcadorBeta(gavetaOff))
                 return true;
 
@@ -345,14 +322,14 @@ namespace RepoModManager
         public static bool TemBackupEstavel(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return false;
-            string pasta = Path.Combine(pastaJogo, AppConfig.PastaBackupEstavel);
+            string pasta = RepoPaths.De(pastaJogo).BackupEstavel;
             return Directory.Exists(pasta) && (GavetaTemNossoModpack(pasta) || PastaTemAlgumItemDeMod(pasta));
         }
 
         public static bool TemBackupBeta(string pastaJogo)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return false;
-            string pasta = Path.Combine(pastaJogo, AppConfig.PastaBackupBeta);
+            string pasta = RepoPaths.De(pastaJogo).BackupBeta;
             return Directory.Exists(pasta) && (GavetaTemMarcadorBeta(pasta) || GavetaTemNossoModpack(pasta));
         }
 
@@ -360,40 +337,29 @@ namespace RepoModManager
         {
             if (string.IsNullOrEmpty(pastaJogo)) return;
             EstadoLocalService.Atualizar(pastaJogo, e => e.Canal = ehBeta ? "Beta" : "Estavel");
-            EstadoLocalService.LimparMarcadoresOcultosAntigos(pastaJogo);
         }
 
-        // Retorna a pasta de backup local que contém o canal pedido:
-        // 1º _Modpack_Grupo_OFF (se o canal guardado lá for o pedido)
-        // 2º _Modpack_Beta_Backup ou _Modpack_Estavel_Backup
         public static string ObterPastaBackupDoCanal(string pastaJogo, bool paraBeta)
         {
             if (string.IsNullOrEmpty(pastaJogo)) return null;
 
-            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
-            if (GavetaTemNossoModpack(gavetaOff) && GavetaTemMarcadorBeta(gavetaOff) == paraBeta)
-                return gavetaOff;
+            var p = RepoPaths.De(pastaJogo);
+            if (GavetaTemNossoModpack(p.GavetaOff) && GavetaTemMarcadorBeta(p.GavetaOff) == paraBeta)
+                return p.GavetaOff;
 
-            string pastaCanal = Path.Combine(pastaJogo, paraBeta ? AppConfig.PastaBackupBeta : AppConfig.PastaBackupEstavel);
+            string pastaCanal = paraBeta ? p.BackupBeta : p.BackupEstavel;
             bool temCanal = paraBeta ? TemBackupBeta(pastaJogo) : TemBackupEstavel(pastaJogo);
             return temCanal ? pastaCanal : null;
         }
 
-        // Guarda o que estiver na raiz (ou em _Modpack_Grupo_OFF) SEMPRE na gaveta do canal real dele,
-        // evitando jogar um Beta dentro de _Modpack_Estavel_Backup (ou vice-versa).
         public static bool GuardarCanalAtualNaGavetaCorreta(string pastaJogo, bool ehAdmin, out bool eraBetaGuardado)
         {
             eraBetaGuardado = CanalAtualEhBeta(pastaJogo);
-            string gavetaDestino = Path.Combine(
-                pastaJogo,
-                eraBetaGuardado ? AppConfig.PastaBackupBeta : AppConfig.PastaBackupEstavel);
-
+            var p = RepoPaths.De(pastaJogo);
+            string gavetaDestino = eraBetaGuardado ? p.BackupBeta : p.BackupEstavel;
             return GuardarCanalCompletoNaGaveta(pastaJogo, gavetaDestino, ehAdmin);
         }
 
-        // Auto-cura para quem sofreu o bug antigo (Vanilla -> Beta/Estavel):
-        // remove sobras duplicadas em _Modpack_Grupo_OFF ou realoca o canal oposto para a gaveta certa
-        // sem perder arquivos de Admin (ModsPermitidos, Publico.txt, ConfigsProtegidasAdm).
         public static void SaneamentoGavetasPosBug(string pastaJogo, bool ehAdmin, Action<string, string> aoLog = null)
         {
             if (string.IsNullOrEmpty(pastaJogo) || !Directory.Exists(pastaJogo))
@@ -401,26 +367,11 @@ namespace RepoModManager
 
             try
             {
-                // Migra pasta OFF legada (_Modpack_Grupo_OFF -> _Modpack_NoobSupremo_OFF)
-                string gavetaLegada = Path.Combine(pastaJogo, AppConfig.PastaNossoOffLegado);
-                string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
-                if (Directory.Exists(gavetaLegada))
-                {
-                    if (!Directory.Exists(gavetaOff))
-                    {
-                        MoverDiretorioSeguro(gavetaLegada, gavetaOff);
-                        aoLog?.Invoke("MIGRAÇÃO", AppConfig.PastaNossoOffLegado + " renomeada para " + AppConfig.PastaNossoOff + ".");
-                    }
-                    else if (!PastaTemAlgumItemDeMod(gavetaLegada))
-                    {
-                        ExcluirDiretorioSeguro(gavetaLegada);
-                    }
-                }
+                var p = RepoPaths.De(pastaJogo);
+                string gavetaOff = p.GavetaOff;
+                string bkpEstavel = p.BackupEstavel;
+                string bkpBeta = p.BackupBeta;
 
-                string bkpEstavel = Path.Combine(pastaJogo, AppConfig.PastaBackupEstavel);
-                string bkpBeta = Path.Combine(pastaJogo, AppConfig.PastaBackupBeta);
-
-                // 1. Limpa gavetas quebradas/vazias (sem BepInEx nem winhttp.dll)
                 foreach (string g in new[] { gavetaOff, bkpEstavel, bkpBeta })
                 {
                     if (Directory.Exists(g) && !PastaTemAlgumItemDeMod(g))
@@ -433,45 +384,38 @@ namespace RepoModManager
                 if (!Directory.Exists(gavetaOff))
                     return;
 
-                bool raizAtiva = RaizTemNossoModpackIntegro(pastaJogo) ||
-                                 (ehAdmin && Directory.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx)) &&
-                                  !RaizEhApenasBaseVazia(pastaJogo) && !RaizTemApenasPastaAdmin(pastaJogo));
-
+                bool raizAtiva = WorkspaceStateDetector.RaizTemModpackAtivo(pastaJogo, ehAdmin);
                 bool offEhBeta = GavetaTemMarcadorBeta(gavetaOff);
 
                 if (raizAtiva)
                 {
-                    // Antes de mexer em _Modpack_Grupo_OFF, resgata listas Admin mais recentes
                     SincronizarListasAdminEntreCanais(gavetaOff, pastaJogo);
 
                     bool raizEhBeta = RaizEhBeta(pastaJogo);
                     if (offEhBeta == raizEhBeta)
                     {
-                        // Mesmo canal já ativo na raiz -> sobra duplicada do bug antigo
                         ExcluirDiretorioSeguro(gavetaOff);
-                        aoLog?.Invoke("LIMPEZA", "Sobra duplicada em _Modpack_Grupo_OFF (mesmo canal já ativo na raiz) removida.");
+                        aoLog?.Invoke("LIMPEZA", "Sobra duplicada em " + AppConfig.PastaNossoOff + " removida.");
                     }
                     else
                     {
-                        // Canal oposto ficou preso em _Modpack_Grupo_OFF -> move para a gaveta dedicada se mais recente
                         string gavetaCerta = offEhBeta ? bkpBeta : bkpEstavel;
                         bool destinoExiste = Directory.Exists(gavetaCerta) && PastaTemAlgumItemDeMod(gavetaCerta);
 
                         if (!destinoExiste || ObterDataMaisRecenteGavetaUtc(gavetaOff) > ObterDataMaisRecenteGavetaUtc(gavetaCerta))
                         {
                             MoverDiretorioSeguro(gavetaOff, gavetaCerta);
-                            aoLog?.Invoke("LIMPEZA", $"Backup de _Modpack_Grupo_OFF reorganizado em '{Path.GetFileName(gavetaCerta)}'.");
+                            aoLog?.Invoke("LIMPEZA", $"Backup reorganizado em '{Path.GetFileName(gavetaCerta)}'.");
                         }
                         else
                         {
                             ExcluirDiretorioSeguro(gavetaOff);
-                            aoLog?.Invoke("LIMPEZA", $"Sobra antiga em _Modpack_Grupo_OFF removida (já existe backup mais novo em '{Path.GetFileName(gavetaCerta)}').");
+                            aoLog?.Invoke("LIMPEZA", $"Sobra antiga removida (já existe backup mais novo em '{Path.GetFileName(gavetaCerta)}').");
                         }
                     }
                 }
                 else
                 {
-                    // Está em Vanilla (ou BaseVazia): se existir backup duplicado do MESMO canal na gaveta dedicada, fica só com o mais novo
                     string gavetaMesmoCanal = offEhBeta ? bkpBeta : bkpEstavel;
                     if (Directory.Exists(gavetaMesmoCanal) && PastaTemAlgumItemDeMod(gavetaMesmoCanal))
                     {
@@ -479,13 +423,11 @@ namespace RepoModManager
                         {
                             SincronizarListasAdminEntreCanais(gavetaOff, gavetaMesmoCanal);
                             ExcluirDiretorioSeguro(gavetaOff);
-                            aoLog?.Invoke("LIMPEZA", $"Cópia mais antiga em _Modpack_Grupo_OFF removida (mantido '{Path.GetFileName(gavetaMesmoCanal)}').");
                         }
                         else
                         {
                             SincronizarListasAdminEntreCanais(gavetaMesmoCanal, gavetaOff);
                             ExcluirDiretorioSeguro(gavetaMesmoCanal);
-                            aoLog?.Invoke("LIMPEZA", $"Cópia duplicada antiga '{Path.GetFileName(gavetaMesmoCanal)}' removida (mantido _Modpack_Grupo_OFF).");
                         }
                     }
                 }
@@ -499,12 +441,8 @@ namespace RepoModManager
         private static DateTime ObterDataMaisRecenteGavetaUtc(string pasta)
         {
             DateTime melhor = DateTime.MinValue;
-            string[] candidatos =
-            {
-                SyncConfigService.CaminhoLogLocal(pasta),
-                EstadoLocalService.CaminhoEstado(pasta),
-                SyncConfigService.CaminhoManifestoLocal(pasta)
-            };
+            var p = RepoPaths.De(pasta);
+            string[] candidatos = { p.ModpackLogTxt, p.EstadoTxt, p.ManifestoTxt };
 
             foreach (string c in candidatos)
             {
@@ -521,7 +459,6 @@ namespace RepoModManager
             return melhor;
         }
 
-        // Guarda o ambiente completo do canal atual (mods + _Modpack_Dados + _Modpack_Log.txt) numa gaveta dedicada
         public static bool GuardarCanalCompletoNaGaveta(string pastaJogo, string pastaDestinoGaveta, bool ehAdmin)
         {
             EncerrarProcessosAuxiliaresDoJogo(pastaJogo);
@@ -529,7 +466,7 @@ namespace RepoModManager
             if (ehAdmin)
                 SyncConfigService.RestaurarModsPrivadosAdmin(pastaJogo, null);
 
-            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
+            string gavetaOff = RepoPaths.De(pastaJogo).GavetaOff;
             bool raizTemNosso = RaizTemMarcadorNosso(pastaJogo) ||
                                 (ehAdmin && !RaizEhApenasBaseVazia(pastaJogo) &&
                                  !RaizTemApenasPastaAdmin(pastaJogo) &&
@@ -557,120 +494,39 @@ namespace RepoModManager
                 RemoverPastaSeVazia(gavetaOff);
             }
 
-            string dadosOrigem = Path.Combine(pastaJogo, AppConfig.PastaDadosInternos);
-            string dadosDestino = Path.Combine(pastaDestinoGaveta, AppConfig.PastaDadosInternos);
-            if (Directory.Exists(dadosOrigem))
-                MoverDiretorioSeguro(dadosOrigem, dadosDestino);
-
-            string logOrigem = Path.Combine(pastaJogo, AppConfig.ArquivoLog);
-            string logDestino = Path.Combine(pastaDestinoGaveta, AppConfig.ArquivoLog);
-            if (File.Exists(logOrigem))
-                MoverArquivoSeguro(logOrigem, logDestino);
-
             return true;
         }
 
-        // Restaura um canal completo salvo anteriormente (_Modpack_Estavel_Backup ou _Modpack_Beta_Backup) para a raiz
         public static void RestaurarCanalCompletoDaGaveta(string pastaJogo, string pastaOrigemGaveta, Action<string> aoAvisoBackup)
         {
             EncerrarProcessosAuxiliaresDoJogo(pastaJogo);
             GuardarModsDoAmigoSeExistirem(pastaJogo, aoAvisoBackup);
             RemoverArquivosDeModDaRaiz(pastaJogo);
 
-            string dadosRaiz = Path.Combine(pastaJogo, AppConfig.PastaDadosInternos);
-            if (Directory.Exists(dadosRaiz))
-                ExcluirDiretorioSeguro(dadosRaiz);
-
-            string logRaiz = Path.Combine(pastaJogo, AppConfig.ArquivoLog);
-            if (File.Exists(logRaiz))
-                ExcluirArquivoSeguro(logRaiz);
-
             MoverItensDeMod(pastaOrigemGaveta, pastaJogo);
-
-            string dadosOrigem = Path.Combine(pastaOrigemGaveta, AppConfig.PastaDadosInternos);
-            if (Directory.Exists(dadosOrigem))
-            {
-                if (!Directory.Exists(SyncConfigService.CaminhoPastaNoobSupremo(pastaJogo)))
-                    MoverDiretorioSeguro(dadosOrigem, dadosRaiz);
-                else
-                    ExcluirDiretorioSeguro(dadosOrigem);
-            }
-
-            string logOrigem = Path.Combine(pastaOrigemGaveta, AppConfig.ArquivoLog);
-            if (File.Exists(logOrigem))
-            {
-                string logNovo = SyncConfigService.CaminhoLogLocal(pastaJogo);
-                if (!File.Exists(logNovo))
-                    MoverArquivoSeguro(logOrigem, logNovo);
-                else
-                    ExcluirArquivoSeguro(logOrigem);
-            }
-
             RemoverPastaSeVazia(pastaOrigemGaveta);
             SyncConfigService.MigrarEstruturaLegadaParaNoobSupremo(pastaJogo);
         }
 
-        // Clona a base do backup origem quando o destino ainda não tem gaveta (Estável -> Beta ou Beta -> Estável)
-        public static void SemearCanalDoBackupAdmin(string pastaJogo, string pastaBackupOrigem, bool destinoEhBeta)
-        {
-            if (string.IsNullOrEmpty(pastaBackupOrigem) || !Directory.Exists(pastaBackupOrigem))
-                return;
-
-            string bepOrigem = Path.Combine(pastaBackupOrigem, AppConfig.PastaBepInEx);
-            string bepRaiz = Path.Combine(pastaJogo, AppConfig.PastaBepInEx);
-            if (Directory.Exists(bepOrigem))
-                CopiarDiretorioRecursivo(bepOrigem, bepRaiz);
-
-            foreach (string arq in AppConfig.ArquivosRaizMod)
-            {
-                string src = Path.Combine(pastaBackupOrigem, arq);
-                if (File.Exists(src))
-                    CopiarArquivoSeguro(src, Path.Combine(pastaJogo, arq));
-            }
-
-            string manifestoNovoOrigem = SyncConfigService.CaminhoManifestoLocal(pastaBackupOrigem);
-            string manifestoLegadoOrigem = Path.Combine(pastaBackupOrigem, AppConfig.PastaDadosInternos, AppConfig.ArquivoManifesto);
-            string manifestoRaiz = SyncConfigService.CaminhoManifestoLocal(pastaJogo);
-            if (!File.Exists(manifestoRaiz))
-            {
-                string srcMan = File.Exists(manifestoNovoOrigem) ? manifestoNovoOrigem : manifestoLegadoOrigem;
-                if (File.Exists(srcMan))
-                    CopiarArquivoSeguro(srcMan, manifestoRaiz);
-            }
-
-            MarcarOuLimparBetaNaRaiz(pastaJogo, destinoEhBeta);
-        }
-
-        public static void SemearBetaDoBackupEstavelAdmin(string pastaJogo)
-            => SemearCanalDoBackupAdmin(pastaJogo, Path.Combine(pastaJogo, AppConfig.PastaBackupEstavel), destinoEhBeta: true);
-
-        // Clona o canal ativo na raiz para a gaveta de backup correspondente, mantendo a raiz intacta
-        // para que o instalador baixe apenas o diff do novo canal.
         public static bool ClonarCanalAtualComoBackupMantendoRaiz(string pastaJogo, bool ehAdmin, out bool origemEraBeta)
         {
             origemEraBeta = false;
             if (string.IsNullOrEmpty(pastaJogo) || !Directory.Exists(pastaJogo))
                 return false;
 
-            bool raizTemNosso = RaizTemNossoModpackIntegro(pastaJogo) ||
-                                (ehAdmin &&
-                                 Directory.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx)) &&
-                                 !RaizEhApenasBaseVazia(pastaJogo) &&
-                                 !RaizTemApenasPastaAdmin(pastaJogo));
-            if (!raizTemNosso)
+            if (!WorkspaceStateDetector.RaizTemModpackAtivo(pastaJogo, ehAdmin))
                 return false;
 
             origemEraBeta = RaizEhBeta(pastaJogo);
-            string destinoBackup = Path.Combine(pastaJogo, origemEraBeta ? AppConfig.PastaBackupBeta : AppConfig.PastaBackupEstavel);
+            var p = RepoPaths.De(pastaJogo);
+            string destinoBackup = origemEraBeta ? p.BackupBeta : p.BackupEstavel;
 
             if (Directory.Exists(destinoBackup))
                 ExcluirDiretorioSeguro(destinoBackup);
             Directory.CreateDirectory(destinoBackup);
 
-            string bepOrigem = Path.Combine(pastaJogo, AppConfig.PastaBepInEx);
-            string bepDest = Path.Combine(destinoBackup, AppConfig.PastaBepInEx);
-            if (Directory.Exists(bepOrigem))
-                CopiarDiretorioRecursivo(bepOrigem, bepDest);
+            if (Directory.Exists(p.BepInEx))
+                CopiarDiretorioRecursivo(p.BepInEx, Path.Combine(destinoBackup, AppConfig.PastaBepInEx));
 
             foreach (string arq in AppConfig.ArquivosRaizMod)
             {
@@ -682,27 +538,19 @@ namespace RepoModManager
             return true;
         }
 
-        // Retorna a pasta real (raiz, _Modpack_NoobSupremo_OFF, _Modpack_Estavel_Backup ou _Modpack_Beta_Backup)
-        // onde o canal solicitado (Estável ou Beta) reside no disco, ou null se não estiver baixado.
         public static string ResolverPastaRealDoCanal(string pastaJogo, bool canalBeta, bool modoAdmin)
         {
             if (string.IsNullOrEmpty(pastaJogo) || !Directory.Exists(pastaJogo))
                 return null;
 
-            bool raizAtiva = RaizTemNossoModpackIntegro(pastaJogo) ||
-                             (modoAdmin &&
-                              Directory.Exists(Path.Combine(pastaJogo, AppConfig.PastaBepInEx)) &&
-                              !RaizEhApenasBaseVazia(pastaJogo) &&
-                              !RaizTemApenasPastaAdmin(pastaJogo));
-
-            if (raizAtiva && RaizEhBeta(pastaJogo) == canalBeta)
+            if (WorkspaceStateDetector.RaizTemModpackAtivo(pastaJogo, modoAdmin) && RaizEhBeta(pastaJogo) == canalBeta)
                 return pastaJogo;
 
-            string gavetaOff = Path.Combine(pastaJogo, AppConfig.PastaNossoOff);
-            if (GavetaTemNossoModpack(gavetaOff) && GavetaTemMarcadorBeta(gavetaOff) == canalBeta)
-                return gavetaOff;
+            var p = RepoPaths.De(pastaJogo);
+            if (GavetaTemNossoModpack(p.GavetaOff) && GavetaTemMarcadorBeta(p.GavetaOff) == canalBeta)
+                return p.GavetaOff;
 
-            string bkp = Path.Combine(pastaJogo, canalBeta ? AppConfig.PastaBackupBeta : AppConfig.PastaBackupEstavel);
+            string bkp = canalBeta ? p.BackupBeta : p.BackupEstavel;
             if (Directory.Exists(bkp) && (GavetaTemNossoModpack(bkp) || PastaTemAlgumItemDeMod(bkp)))
                 return bkp;
 
@@ -712,7 +560,6 @@ namespace RepoModManager
         public static bool CanalEstaBaixado(string pastaJogo, bool canalBeta, bool modoAdmin)
             => !string.IsNullOrEmpty(ResolverPastaRealDoCanal(pastaJogo, canalBeta, modoAdmin));
 
-        // Sincroniza listas ADM + espelha lojas e mapas (incluindo exclusões) do canal de onde você saiu -> destino
         public static void SincronizarListasELojasEntreCanais(string pastaOrigemCanal, string pastaJogo, bool modoAdmin)
         {
             if (string.IsNullOrEmpty(pastaOrigemCanal) || !Directory.Exists(pastaOrigemCanal))
@@ -721,14 +568,12 @@ namespace RepoModManager
             var orig = RepoPaths.De(pastaOrigemCanal);
             var dest = RepoPaths.De(pastaJogo);
 
-            // Pastas de mapas/lojas comuns (vale para ADM e usuário normal com Beta)
             EspelharSubpastaComRemocoes(Path.Combine(orig.NoobSupremo, "MapsEdits"), Path.Combine(dest.NoobSupremo, "MapsEdits"));
             EspelharSubpastaComRemocoes(Path.Combine(orig.NoobSupremo, "Shop"), Path.Combine(dest.NoobSupremo, "Shop"));
 
             if (!modoAdmin)
                 return;
 
-            // Listas de controle do ADM (origem prevalece sempre que tiver entradas reais)
             CopiarListaAdminPriorizandoOrigem(orig.WhitelistHostCfg, dest.WhitelistHostCfg);
             CopiarListaAdminPriorizandoOrigem(orig.ListaPublicoTxt, dest.ListaPublicoTxt);
 
@@ -743,14 +588,10 @@ namespace RepoModManager
                 }
             }
 
-            // Lojas e mapas do ADM: espelho fiel (se você deletou uma loja na origem, ela é deletada no destino)
             EspelharSubpastaComRemocoes(Path.Combine(orig.AdminDir, "MapsEdits"), Path.Combine(dest.AdminDir, "MapsEdits"));
             EspelharSubpastaComRemocoes(Path.Combine(orig.AdminDir, "Shop"), Path.Combine(dest.AdminDir, "Shop"));
-
-            SyncConfigService.EspelharArquivosParaCheckLibLegado(pastaJogo);
         }
 
-        // Mantido como alias para compatibilidade com chamadas antigas
         public static void SincronizarListasAdminEntreCanais(string pastaOrigemCanal, string pastaJogo)
             => SincronizarListasELojasEntreCanais(pastaOrigemCanal, pastaJogo, modoAdmin: true);
 
@@ -784,7 +625,6 @@ namespace RepoModManager
             return false;
         }
 
-        // Espelha origem -> destino copiando novos/alterados e removendo o que foi deletado na origem
         private static void EspelharSubpastaComRemocoes(string dirOrigem, string dirDestino)
         {
             if (!Directory.Exists(dirOrigem))
@@ -800,7 +640,7 @@ namespace RepoModManager
 
                 string dest = Path.Combine(dirDestino, rel.Replace('/', Path.DirectorySeparatorChar));
                 if (!File.Exists(dest) ||
-                    !string.Equals(CalcularGitBlobSha1(arqOrig), CalcularGitBlobSha1(dest), StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(DiskHashCache.CalcularGitBlobSha1(arqOrig), DiskHashCache.CalcularGitBlobSha1(dest), StringComparison.OrdinalIgnoreCase))
                 {
                     CopiarArquivoSeguro(arqOrig, dest);
                 }
@@ -819,7 +659,6 @@ namespace RepoModManager
             }
         }
 
-        // Roda APENAS em Beta -> Estável (Modo ADM): leva mods extras pessoais fora do manifesto oficial
         public static int SincronizarModsExtrasAdminEntreCanais(
             string pastaOrigemBeta,
             string pastaJogoEstavel,
@@ -872,7 +711,7 @@ namespace RepoModManager
                 if (temManifesto)
                 {
                     if (manifestOrig.ContainsKey(relRepo) || largeOrig.ContainsKey(relRepo))
-                        continue; // Era oficial do Beta: não vaza para o Estável
+                        continue;
                 }
                 else if (!SyncConfigService.ArquivoConfirmadoParaPublico(relDentro, listaPublico))
                 {
@@ -880,11 +719,11 @@ namespace RepoModManager
                 }
 
                 if (arquivosGitDest != null && arquivosGitDest.ContainsKey(relRepo))
-                    continue; // Existe no Git Estável: o sync oficial cuida dele
+                    continue;
 
                 string dest = SyncConfigService.CombinarCaminhoRelativo(pastaDestino, relRepo);
                 if (!File.Exists(dest) ||
-                    !string.Equals(CalcularGitBlobSha1(arq), CalcularGitBlobSha1(dest), StringComparison.OrdinalIgnoreCase))
+                    !string.Equals(DiskHashCache.CalcularGitBlobSha1(arq), DiskHashCache.CalcularGitBlobSha1(dest), StringComparison.OrdinalIgnoreCase))
                 {
                     CopiarArquivoSeguro(arq, dest);
                     copiados++;
@@ -899,7 +738,7 @@ namespace RepoModManager
             if (string.IsNullOrEmpty(pastaJogo)) return false;
             if (!EstadoLocalService.Ler(pastaJogo).BaseVazia) return false;
 
-            string pastaPlugins = Path.Combine(pastaJogo, AppConfig.PastaBepInEx, "plugins");
+            string pastaPlugins = RepoPaths.De(pastaJogo).Plugins;
             if (!Directory.Exists(pastaPlugins)) return true;
 
             foreach (string dll in Directory.GetFiles(pastaPlugins, "*.dll", SearchOption.AllDirectories))
@@ -913,10 +752,7 @@ namespace RepoModManager
         }
 
         public static bool GavetaTemNossoModpack(string pastaGaveta)
-        {
-            if (string.IsNullOrEmpty(pastaGaveta) || !Directory.Exists(pastaGaveta)) return false;
-            return EstadoLocalService.Ler(pastaGaveta).ModpackAtivo;
-        }
+            => !string.IsNullOrEmpty(pastaGaveta) && Directory.Exists(pastaGaveta) && EstadoLocalService.Ler(pastaGaveta).ModpackAtivo;
 
         public static bool PastaTemAlgumItemDeMod(string pastaBase)
         {
@@ -972,9 +808,7 @@ namespace RepoModManager
             if (RaizEhApenasBaseVazia(pastaJogo)) return;
             if (RaizTemApenasPastaAdmin(pastaJogo)) return;
 
-            EstadoLocalService.LimparMarcadoresOcultosAntigos(pastaJogo);
-
-            string pastaBackup = Path.Combine(pastaJogo, AppConfig.PastaBackupAmigo);
+            string pastaBackup = RepoPaths.De(pastaJogo).BackupAmigo;
             if (Directory.Exists(pastaBackup))
                 ExcluirDiretorioSeguro(pastaBackup);
 
@@ -1018,8 +852,7 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // OPERAÇÕES RESILIENTES DE ARQUIVO/PASTA (RETRY + READONLY + FALLBACK)
-        // Evita erro intermitente de "acesso negado" por antivírus, Explorer ou UnityCrashHandler
+        // OPERAÇÕES RESILIENTES DE ARQUIVO/PASTA
         // ============================================================
         private static readonly int[] AtrasosRetryMs = { 150, 250, 400, 600, 800, 1000, 1300 };
 
@@ -1048,11 +881,7 @@ namespace RepoModManager
                                     if (!string.IsNullOrEmpty(caminhoProc))
                                         pertenceAoJogo = caminhoProc.StartsWith(pastaNorm, StringComparison.OrdinalIgnoreCase);
                                 }
-                                catch
-                                {
-                                    // Se não conseguir ler MainModule, evita encerrar processo de outro jogo
-                                    pertenceAoJogo = false;
-                                }
+                                catch { pertenceAoJogo = false; }
                             }
 
                             if (pertenceAoJogo && !p.HasExited)
@@ -1062,10 +891,7 @@ namespace RepoModManager
                             }
                         }
                         catch { }
-                        finally
-                        {
-                            p.Dispose();
-                        }
+                        finally { p.Dispose(); }
                     }
                 }
                 catch { }
@@ -1207,10 +1033,7 @@ namespace RepoModManager
                     File.Delete(caminho);
                     return;
                 }
-                catch (FileNotFoundException)
-                {
-                    return;
-                }
+                catch (FileNotFoundException) { return; }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
                     ultimoErro = ex;
@@ -1225,6 +1048,9 @@ namespace RepoModManager
         public static void MoverArquivoSeguro(string origem, string destino)
         {
             if (string.IsNullOrEmpty(origem) || !File.Exists(origem))
+                return;
+
+            if (string.Equals(Path.GetFullPath(origem), Path.GetFullPath(destino), StringComparison.OrdinalIgnoreCase))
                 return;
 
             string dir = Path.GetDirectoryName(destino);
@@ -1251,7 +1077,6 @@ namespace RepoModManager
                 }
             }
 
-            // Fallback: cópia segura + remoção da origem
             try
             {
                 CopiarArquivoSeguro(origem, destino);
@@ -1279,10 +1104,7 @@ namespace RepoModManager
                     Directory.Delete(pasta, true);
                     return;
                 }
-                catch (DirectoryNotFoundException)
-                {
-                    return;
-                }
+                catch (DirectoryNotFoundException) { return; }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
                     ultimoErro = ex;
@@ -1290,7 +1112,6 @@ namespace RepoModManager
                 }
             }
 
-            // Remoção granular arquivo por arquivo para vencer travas parciais ou apontar exatamente qual arquivo está em uso
             foreach (string arquivo in Directory.GetFiles(pasta, "*.*", SearchOption.AllDirectories))
                 ExcluirArquivoSeguro(arquivo);
 
@@ -1319,10 +1140,7 @@ namespace RepoModManager
                     Directory.Delete(pasta, false);
                     return;
                 }
-                catch (DirectoryNotFoundException)
-                {
-                    return;
-                }
+                catch (DirectoryNotFoundException) { return; }
                 catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
                 {
                     ultimoErro = ex;
@@ -1337,6 +1155,9 @@ namespace RepoModManager
         public static void MoverDiretorioSeguro(string origem, string destino)
         {
             if (string.IsNullOrEmpty(origem) || !Directory.Exists(origem))
+                return;
+
+            if (string.Equals(Path.GetFullPath(origem).TrimEnd('\\'), Path.GetFullPath(destino).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
                 return;
 
             LimparAtributosRecursivo(origem);
@@ -1363,8 +1184,6 @@ namespace RepoModManager
                 }
             }
 
-            // Fallback seguro: se o Explorer ou antivírus manteve handle na pasta raiz impedindo rename,
-            // copia todo o conteúdo com retry e depois limpa a origem com retry.
             try
             {
                 CopiarDiretorioRecursivo(origem, destino);
@@ -1448,19 +1267,13 @@ namespace RepoModManager
             }
         }
 
-        [DllImport("kernel32.dll")]
-        private static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
-
-        // Compacta LOH e devolve memória ociosa ao Windows após operações pesadas (hash/ZIP/download)
+        // #24: Compactacao leve de LOH sem paginacao forcada (evita engasgos em PC fraco)
         public static void OtimizarMemoriaProcesso()
         {
             try
             {
                 GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false);
-                GC.WaitForPendingFinalizers();
-                using (var proc = Process.GetCurrentProcess())
-                    SetProcessWorkingSetSize(proc.Handle, (IntPtr)(-1), (IntPtr)(-1));
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
             }
             catch { }
         }
@@ -1485,7 +1298,7 @@ namespace RepoModManager
                 return "";
 
             byte[] cabecalho = Encoding.ASCII.GetBytes("blob " + tamanho + "\0");
-            byte[] buffer = new byte[65536]; // 64 KB (< 85 KB LOH threshold — zero alocação no LOH)
+            byte[] buffer = new byte[65536];
 
             using (var sha1 = SHA1.Create())
             {
@@ -1534,7 +1347,7 @@ namespace RepoModManager
             {
                 if (fs.Read(cabecalho, 0, 2) != 2) return false;
             }
-            if (cabecalho[0] != 0x4D || cabecalho[1] != 0x5A) return false; // Assinatura MZ
+            if (cabecalho[0] != 0x4D || cabecalho[1] != 0x5A) return false;
 
             string shaBaixado = CalcularGitBlobSha1(caminhoTemp);
             return string.Equals(shaBaixado, shaEsperado, StringComparison.OrdinalIgnoreCase);
@@ -1572,10 +1385,7 @@ namespace RepoModManager
                         File.Delete(arquivo);
                         break;
                     }
-                    catch
-                    {
-                        Thread.Sleep(250);
-                    }
+                    catch { Thread.Sleep(250); }
                 }
             }
         }

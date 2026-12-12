@@ -21,7 +21,7 @@ namespace RepoModManager
         public bool EhBeta => string.Equals(VersaoModpack, "Beta", StringComparison.OrdinalIgnoreCase);
         public bool EhPublico => string.Equals(ModoLobbyAdm, "Publico", StringComparison.OrdinalIgnoreCase);
 
-        // Propriedades de compatibilidade com chamadas existentes
+        // Propriedades de compatibilidade (mantidas ate a refatoracao de UI na Fase 4)
         public string Canal { get => VersaoModpack; set => VersaoModpack = value; }
         public string Grafico { get => PerfilGrafico; set => PerfilGrafico = value; }
         public string ModoServidor
@@ -80,30 +80,22 @@ namespace RepoModManager
 
         public static bool ObterReset1Global()
         {
-            try { return File.Exists(AppConfig.CaminhoReset1Global) && File.ReadAllText(AppConfig.CaminhoReset1Global, Encoding.UTF8).Trim().Equals("True", StringComparison.OrdinalIgnoreCase); }
-            catch { return false; }
+            return AppSettingsStore.Load().Reset1Done;
         }
 
         public static void SalvarReset1Global(bool valor)
         {
-            try { Directory.CreateDirectory(AppConfig.PastaDadosAppLocal); File.WriteAllText(AppConfig.CaminhoReset1Global, valor ? "True" : "False", AppConfig.Utf8SemBom); }
-            catch { }
+            AppSettingsStore.Update(s => s.Reset1Done = valor);
         }
 
         public static bool? ObterLogsGlobal()
         {
-            try
-            {
-                if (!File.Exists(AppConfig.CaminhoLogsGlobal)) return null;
-                return File.ReadAllText(AppConfig.CaminhoLogsGlobal, Encoding.UTF8).Trim().Equals("True", StringComparison.OrdinalIgnoreCase);
-            }
-            catch { return null; }
+            return AppSettingsStore.Load().GlobalLogsDiagnostic;
         }
 
         public static void SalvarLogsGlobal(bool valor)
         {
-            try { Directory.CreateDirectory(AppConfig.PastaDadosAppLocal); File.WriteAllText(AppConfig.CaminhoLogsGlobal, valor ? "True" : "False", AppConfig.Utf8SemBom); }
-            catch { }
+            AppSettingsStore.Update(s => s.GlobalLogsDiagnostic = valor);
         }
 
         public static EstadoLocal Ler(string pastaBase)
@@ -114,7 +106,7 @@ namespace RepoModManager
 
             string caminho = CaminhoEstado(pastaBase);
             if (!File.Exists(caminho))
-                return InferirDoLegado(pastaBase);
+                return InferirBasico(pastaBase);
 
             bool leuEstadoInstalacaoNovo = false;
             bool legadoModpackAtivo = false;
@@ -210,10 +202,11 @@ namespace RepoModManager
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
 
+            var p = RepoPaths.De(pastaBase);
             bool ehPcAdmin = incluirCamposAdmin ||
                              estado.GravarModoLobbyAdm ||
-                             File.Exists(RepoPaths.De(pastaBase).WhitelistHostCfg) ||
-                             File.Exists(RepoPaths.De(pastaBase).ListaPublicoTxt);
+                             File.Exists(p.WhitelistHostCfg) ||
+                             File.Exists(p.ListaPublicoTxt);
 
             bool reset1Final = estado.Reset1 || ehPcAdmin || ObterReset1Global();
             if (reset1Final) SalvarReset1Global(true);
@@ -250,76 +243,35 @@ namespace RepoModManager
             if (string.IsNullOrEmpty(pastaJogo))
                 return;
 
-            string pastaBep = RepoPaths.De(pastaJogo).BepInEx;
-            if (!Directory.Exists(pastaBep))
+            if (!Directory.Exists(RepoPaths.De(pastaJogo).BepInEx))
                 return;
 
             if (!ExisteEstado(pastaJogo))
             {
-                EstadoLocal inferido = InferirDoLegado(pastaJogo);
+                EstadoLocal inferido = InferirBasico(pastaJogo);
                 Salvar(pastaJogo, inferido);
                 aoLog?.Invoke("INFO", $"estado.txt criado (Versão={inferido.VersaoModpack}, Gráfico={inferido.PerfilGrafico}, Estado={inferido.EstadoInstalacao}).");
             }
-
-            LimparMarcadoresOcultosAntigos(pastaJogo);
         }
 
         public static void LimparMarcadoresOcultosAntigos(string pastaBase)
         {
-            string[] antigos =
-            {
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorNosso),
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorBeta),
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.ArquivoMarcadorBase),
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo, AppConfig.ArquivoMarcadorNosso),
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo, AppConfig.ArquivoMarcadorBeta),
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, AppConfig.PastaNoobSupremo, AppConfig.ArquivoMarcadorBase),
-                Path.Combine(pastaBase, AppConfig.PastaBepInEx, "plugins", GraficoService.PastaGrafico, ".modo_grafico")
-            };
-
-            foreach (string arq in antigos)
-            {
-                if (File.Exists(arq))
-                {
-                    try { GameStorageService.ExcluirArquivoSeguro(arq); } catch { }
-                }
-            }
+            // Migracoes pre-v11 aposentadas na v20 (cobertas pelo reset_1).
         }
 
-        private static EstadoLocal InferirDoLegado(string pastaBase)
+        private static EstadoLocal InferirBasico(string pastaBase)
         {
             var e = new EstadoLocal();
-            string bep = Path.Combine(pastaBase, AppConfig.PastaBepInEx);
-            string ns = Path.Combine(bep, AppConfig.PastaNoobSupremo);
+            var p = RepoPaths.De(pastaBase);
 
-            bool temBeta = File.Exists(Path.Combine(ns, AppConfig.ArquivoMarcadorBeta)) ||
-                           File.Exists(Path.Combine(bep, AppConfig.ArquivoMarcadorBeta));
-            bool temNosso = File.Exists(Path.Combine(ns, AppConfig.ArquivoMarcadorNosso)) ||
-                            File.Exists(Path.Combine(bep, AppConfig.ArquivoMarcadorNosso));
-            bool temBase = File.Exists(Path.Combine(ns, AppConfig.ArquivoMarcadorBase)) ||
-                           File.Exists(Path.Combine(bep, AppConfig.ArquivoMarcadorBase));
+            if (File.Exists(p.ManifestoTxt) || File.Exists(p.NetSyncDat))
+                e.EstadoInstalacao = "Modpack";
 
-            e.VersaoModpack = temBeta ? "Beta" : "Estavel";
-            e.EstadoInstalacao = temNosso ? "Modpack" : (temBase ? "SomenteMenu" : "Vanilla");
-
-            string marcadorGraf = Path.Combine(bep, "plugins", GraficoService.PastaGrafico, ".modo_grafico");
-            if (File.Exists(marcadorGraf))
-            {
-                try { e.PerfilGrafico = NormalizarGrafico(File.ReadAllText(marcadorGraf).Trim()); } catch { }
-            }
-            else if (Directory.Exists(Path.Combine(bep, "plugins", GraficoService.PerfilBatata)))
-                e.PerfilGrafico = GraficoService.PerfilBatata;
-            else if (Directory.Exists(Path.Combine(bep, "plugins", GraficoService.PerfilDesempenho)))
-                e.PerfilGrafico = GraficoService.PerfilDesempenho;
-            else if (Directory.Exists(Path.Combine(bep, "plugins", GraficoService.PerfilQualidade)))
-                e.PerfilGrafico = GraficoService.PerfilQualidade;
-
-            string priv = Path.Combine(pastaBase, AppConfig.PastaModsPrivados);
-            if (Directory.Exists(priv))
+            if (Directory.Exists(p.ModsPrivados))
             {
                 try
                 {
-                    if (Directory.GetFiles(priv, "*.*", SearchOption.AllDirectories).Length > 0)
+                    if (Directory.GetFiles(p.ModsPrivados, "*.*", SearchOption.AllDirectories).Length > 0)
                     {
                         e.ModoLobbyAdm = "Publico";
                         e.GravarModoLobbyAdm = true;

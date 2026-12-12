@@ -1,14 +1,14 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
-using System.Net.Cache;
+using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
@@ -22,6 +22,7 @@ namespace RepoModManager
         public string CommitCurto { get; set; }
         public string Mensagem { get; set; }
         public DateTimeOffset DataLocal { get; set; }
+        public bool DataConfiavel { get; set; }
         public string Erro { get; set; }
     }
 
@@ -54,17 +55,8 @@ namespace RepoModManager
     {
         private static readonly object CacheLock = new object();
         private static readonly Dictionary<string, string> CacheZipPorChave = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        private static WebClient CriarWebClient(string userAgentOverride = null)
-        {
-            var client = new WebClient
-            {
-                Encoding = Encoding.UTF8,
-                CachePolicy = new RequestCachePolicy(RequestCacheLevel.NoCacheNoStore)
-            };
-            client.Headers.Add("User-Agent", string.IsNullOrEmpty(userAgentOverride) ? ("RepoModManager/" + AppConfig.VersaoApp) : userAgentOverride);
-            return client;
-        }
+        private static readonly Dictionary<string, InfoCommitRemoto> CacheCommitDetalhePorSha = new Dictionary<string, InfoCommitRemoto>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, InfoCommitRemoto> CacheCommitModpackPorChave = new Dictionary<string, InfoCommitRemoto>(StringComparer.OrdinalIgnoreCase);
 
         public static string ObterUrlZipCommit(string commitSha, string repo = AppConfig.GitHubRepo)
         {
@@ -79,50 +71,213 @@ namespace RepoModManager
             return $"https://raw.githubusercontent.com/{AppConfig.GitHubUsuario}/{nomeRepo}/{commitSha}/{caminhoEscapado}";
         }
 
+        public static void InvalidarCacheCommits()
+        {
+            lock (CacheLock)
+            {
+                CacheCommitDetalhePorSha.Clear();
+                CacheCommitModpackPorChave.Clear();
+            }
+        }
+
+        public static void LimparZipsTemporariosAntigos()
+        {
+            try
+            {
+                string tempDir = Path.GetTempPath();
+                foreach (string f in Directory.GetFiles(tempDir, "repomodmgr_zip_*.zip"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+                foreach (string f in Directory.GetFiles(tempDir, "repomodmgr_zip_*.part"))
+                {
+                    try { File.Delete(f); } catch { }
+                }
+                foreach (string f in Directory.GetFiles(tempDir, "repo_*_*.zip"))
+                {
+                    try
+                    {
+                        if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(f)).TotalMinutes > 30)
+                            File.Delete(f);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
         // ============================================================
-        // 1. CONSULTA DE ÚLTIMO COMMIT (SEM GASTAR COTA DA API REST!)
-        //    Ordem: Feed .atom -> Git Smart HTTP info/refs -> API REST
+        // 1. CONSULTA DE ÚLTIMO COMMIT (1 pedido leve info/refs + cache por SHA)
         // ============================================================
         public static async Task<InfoCommitRemoto> ConsultarUltimoCommitAsync(
             string repo = AppConfig.GitHubRepo,
-            string branch = AppConfig.GitHubBranch)
+            string branch = AppConfig.GitHubBranch,
+            CancellationToken ct = default(CancellationToken))
         {
             string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
             string nomeBranch = string.IsNullOrEmpty(branch) ? AppConfig.GitHubBranch : branch;
 
-            return await Task.Run(() =>
+            // 1) Git Smart HTTP info/refs (~200 bytes, sempre em tempo real e 0 cota na API REST)
+            var viaGitRefs = await TentarConsultarCommitViaInfoRefsAsync(nomeRepo, nomeBranch, ct).ConfigureAwait(false);
+            if (viaGitRefs != null && viaGitRefs.Sucesso)
             {
-                // 1) Git Smart HTTP info/refs (sempre em tempo real após git push e 0 cota na API REST)
-                var viaGitRefs = TentarConsultarCommitViaInfoRefs(nomeRepo, nomeBranch);
-                if (viaGitRefs != null && viaGitRefs.Sucesso)
+                string chaveSha = nomeRepo + "|" + viaGitRefs.CommitSha;
+                lock (CacheLock)
                 {
-                    // Se o feed Atom já refletir o mesmo SHA, aproveita mensagem e data exata do commit
-                    var viaAtom = TentarConsultarCommitViaAtom(nomeRepo, nomeBranch);
-                    if (viaAtom != null && viaAtom.Sucesso &&
-                        string.Equals(viaAtom.CommitSha, viaGitRefs.CommitSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return viaAtom;
-                    }
-
-                    // Se o feed Atom ainda não atualizou, consulta a API REST para obter o timestamp UTC real do commit
-                    var viaApi = ConsultarCommitViaApiRest(nomeRepo, nomeBranch);
-                    if (viaApi != null && viaApi.Sucesso &&
-                        string.Equals(viaApi.CommitSha, viaGitRefs.CommitSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return viaApi;
-                    }
-
-                    return viaGitRefs;
+                    if (CacheCommitDetalhePorSha.TryGetValue(chaveSha, out var cached) && cached.Sucesso && cached.DataConfiavel)
+                        return cached;
                 }
 
-                // 2) Fallback: Feed Atom
-                var atomFallback = TentarConsultarCommitViaAtom(nomeRepo, nomeBranch);
-                if (atomFallback != null && atomFallback.Sucesso)
-                    return atomFallback;
+                // Busca metadados (mensagem + data exata) apenas 1 vez por commit SHA novo
+                var viaAtom = await TentarConsultarCommitViaAtomAsync(nomeRepo, nomeBranch, ct).ConfigureAwait(false);
+                if (viaAtom != null && viaAtom.Sucesso &&
+                    string.Equals(viaAtom.CommitSha, viaGitRefs.CommitSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    lock (CacheLock) { CacheCommitDetalhePorSha[chaveSha] = viaAtom; }
+                    return viaAtom;
+                }
 
-                // 3) Fallback final: API REST
-                return ConsultarCommitViaApiRest(nomeRepo, nomeBranch);
-            });
+                var viaApi = await ConsultarCommitViaApiRestAsync(nomeRepo, nomeBranch, ct).ConfigureAwait(false);
+                if (viaApi != null && viaApi.Sucesso &&
+                    string.Equals(viaApi.CommitSha, viaGitRefs.CommitSha, StringComparison.OrdinalIgnoreCase))
+                {
+                    lock (CacheLock) { CacheCommitDetalhePorSha[chaveSha] = viaApi; }
+                    return viaApi;
+                }
+
+                return viaGitRefs;
+            }
+
+            // 2) Fallback: Feed Atom
+            var atomFallback = await TentarConsultarCommitViaAtomAsync(nomeRepo, nomeBranch, ct).ConfigureAwait(false);
+            if (atomFallback != null && atomFallback.Sucesso)
+            {
+                lock (CacheLock) { CacheCommitDetalhePorSha[nomeRepo + "|" + atomFallback.CommitSha] = atomFallback; }
+                return atomFallback;
+            }
+
+            // 3) Fallback final: API REST
+            var apiFallback = await ConsultarCommitViaApiRestAsync(nomeRepo, nomeBranch, ct).ConfigureAwait(false);
+            if (apiFallback != null && apiFallback.Sucesso)
+            {
+                lock (CacheLock) { CacheCommitDetalhePorSha[nomeRepo + "|" + apiFallback.CommitSha] = apiFallback; }
+            }
+            return apiFallback;
+        }
+
+        // Consulta a data real do ultimo commit que alterou o MODPACK (BepInEx ou large_files.json),
+        // ignorando commits apenas de .exe, Instalador/, PRIVACIDADE.md, README.md etc.
+        public static async Task<InfoCommitRemoto> ConsultarUltimoCommitModpackAsync(
+            string repo,
+            string branch,
+            string headCommitSha,
+            CancellationToken ct = default(CancellationToken))
+        {
+            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
+            string nomeBranch = string.IsNullOrEmpty(branch) ? AppConfig.GitHubBranch : branch;
+            string chaveCache = !string.IsNullOrEmpty(headCommitSha) ? (nomeRepo + "|" + headCommitSha) : null;
+
+            if (chaveCache != null)
+            {
+                lock (CacheLock)
+                {
+                    if (CacheCommitModpackPorChave.TryGetValue(chaveCache, out var cached))
+                        return cached;
+                }
+            }
+
+            string[] caminhosModpack = { AppConfig.PastaBepInEx, AppConfig.ArquivoManifestoGrandes };
+            InfoCommitRemoto maisRecente = null;
+
+            foreach (string caminho in caminhosModpack)
+            {
+                InfoCommitRemoto atual = await TentarConsultarCommitCaminhoViaAtomAsync(nomeRepo, nomeBranch, caminho, ct).ConfigureAwait(false);
+                if ((atual == null || !atual.DataConfiavel) &&
+                    string.Equals(caminho, AppConfig.PastaBepInEx, StringComparison.OrdinalIgnoreCase))
+                {
+                    atual = await TentarConsultarCommitCaminhoViaApiRestAsync(nomeRepo, nomeBranch, caminho, ct).ConfigureAwait(false);
+                }
+
+                if (atual != null && atual.Sucesso && atual.DataConfiavel)
+                {
+                    if (maisRecente == null || atual.DataLocal.ToUniversalTime() > maisRecente.DataLocal.ToUniversalTime())
+                        maisRecente = atual;
+                }
+            }
+
+            var resultado = maisRecente ?? new InfoCommitRemoto { Sucesso = false, DataConfiavel = false };
+
+            if (chaveCache != null && resultado.Sucesso && resultado.DataConfiavel)
+            {
+                lock (CacheLock)
+                {
+                    CacheCommitModpackPorChave[chaveCache] = resultado;
+                }
+            }
+
+            return resultado;
+        }
+
+        private static async Task<InfoCommitRemoto> TentarConsultarCommitCaminhoViaAtomAsync(
+            string nomeRepo, string nomeBranch, string caminho, CancellationToken ct)
+        {
+            try
+            {
+                string caminhoEscapado = string.Join("/", caminho.Split('/').Select(Uri.EscapeDataString));
+                string url = $"https://github.com/{AppConfig.GitHubUsuario}/{nomeRepo}/commits/{nomeBranch}/{caminhoEscapado}.atom";
+                string xml = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 18, maxRetries: 2, cancellationToken: ct).ConfigureAwait(false);
+                var entradas = ExtrairEntradasAtom(xml);
+                if (entradas.Count == 0 || string.IsNullOrEmpty(entradas[0].Sha) || !entradas[0].DataConfiavel)
+                    return null;
+
+                var e = entradas[0];
+                return new InfoCommitRemoto
+                {
+                    Sucesso = true,
+                    CommitSha = e.Sha,
+                    TreeSha = e.Sha,
+                    CommitCurto = e.Sha.Length >= 7 ? e.Sha.Substring(0, 7) : e.Sha,
+                    Mensagem = e.Titulo ?? "",
+                    DataLocal = e.DataLocal,
+                    DataConfiavel = true
+                };
+            }
+            catch { return null; }
+        }
+
+        private static async Task<InfoCommitRemoto> TentarConsultarCommitCaminhoViaApiRestAsync(
+            string nomeRepo, string nomeBranch, string caminho, CancellationToken ct)
+        {
+            try
+            {
+                string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/commits?sha={Uri.EscapeDataString(nomeBranch)}&path={Uri.EscapeDataString(caminho)}&per_page=1";
+                string json = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 18, maxRetries: 1, cancellationToken: ct).ConfigureAwait(false);
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var arr = serializer.DeserializeObject(json) as object[];
+                if (arr == null || arr.Length == 0) return null;
+
+                var root = arr[0] as Dictionary<string, object>;
+                string sha = ObterString(root, "sha");
+                var commitObj = ObterDict(root, "commit");
+                var committerObj = ObterDict(commitObj, "committer");
+                string dataUtc = ObterString(committerObj, "date");
+                if (string.IsNullOrEmpty(sha) || string.IsNullOrEmpty(dataUtc)) return null;
+
+                DateTimeOffset dataLocal = DateTimeOffset.Parse(
+                    dataUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal).ToLocalTime();
+
+                return new InfoCommitRemoto
+                {
+                    Sucesso = true,
+                    CommitSha = sha,
+                    TreeSha = sha,
+                    CommitCurto = sha.Length >= 7 ? sha.Substring(0, 7) : sha,
+                    Mensagem = (ObterString(commitObj, "message") ?? "").Split('\n')[0].Trim(),
+                    DataLocal = dataLocal,
+                    DataConfiavel = true
+                };
+            }
+            catch { return null; }
         }
 
 #if !STORE_BUILD
@@ -131,27 +286,23 @@ namespace RepoModManager
             string commitSha,
             string repo,
             Action<string> aoAvisoFallback = null,
-            Action<int, bool> aoProgressoZip = null)
+            Action<int, bool> aoProgressoZip = null,
+            CancellationToken ct = default(CancellationToken))
         {
             string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
 
-            // 1) Tenta API REST git/trees (árvore completa sem filtrar por DeveIgnorarNoModpack)
-            var viaApi = await Task.Run(() =>
+            try
             {
-                var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                try
+                string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/git/trees/{commitSha}?recursive=1";
+                string json = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 25, maxRetries: 2, cancellationToken: ct).ConfigureAwait(false);
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                if (!ObterBool(root, "truncated"))
                 {
-                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/git/trees/{commitSha}?recursive=1";
-                    using (var client = CriarWebClient())
+                    object[] itens = ObterArray(root, "tree");
+                    if (itens != null)
                     {
-                        string json = client.DownloadString(url);
-                        var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                        var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
-                        if (ObterBool(root, "truncated")) return null;
-
-                        object[] itens = ObterArray(root, "tree");
-                        if (itens == null) return null;
-
+                        var mapa = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                         foreach (object obj in itens)
                         {
                             var item = obj as Dictionary<string, object>;
@@ -165,26 +316,20 @@ namespace RepoModManager
 
                             mapa[path] = sha;
                         }
+                        if (mapa.Count > 0)
+                            return mapa;
                     }
-                    return mapa.Count > 0 ? mapa : null;
                 }
-                catch { return null; }
-            });
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
 
-            if (viaApi != null)
-                return viaApi;
-
-            // 2) Fallback sem limite via ZIP do commit
             aoAvisoFallback?.Invoke("API do GitHub indisponível/truncada; lendo árvore completa via ZIP direto...");
             string zipCache = ObterCaminhoZipCache(nomeRepo, commitSha);
             if (!File.Exists(zipCache) || new FileInfo(zipCache).Length < 256)
             {
                 LimparZipsCacheAntigos(nomeRepo, zipCache);
-                string zipParcial = zipCache + ".part";
-                if (File.Exists(zipParcial)) try { File.Delete(zipParcial); } catch { }
-                await BaixarArquivoAsync(ObterUrlZipCommit(commitSha, nomeRepo), zipParcial, aoProgressoZip);
-                if (File.Exists(zipCache)) try { File.Delete(zipCache); } catch { }
-                File.Move(zipParcial, zipCache);
+                await BaixarArquivoAsync(ObterUrlZipCommit(commitSha, nomeRepo), zipCache, aoProgressoZip, ct).ConfigureAwait(false);
             }
 
             lock (CacheLock) { CacheZipPorChave[nomeRepo + "|" + commitSha] = zipCache; }
@@ -196,6 +341,7 @@ namespace RepoModManager
                 {
                     foreach (ZipArchiveEntry entry in archive.Entries)
                     {
+                        ct.ThrowIfCancellationRequested();
                         if (string.IsNullOrEmpty(entry.Name)) continue;
                         string rel = SyncConfigService.ExtrairCaminhoRelativoDoZip(entry.FullName);
                         if (string.IsNullOrEmpty(rel)) continue;
@@ -211,131 +357,118 @@ namespace RepoModManager
                     }
                 }
                 return mapa;
-            });
+            }, ct).ConfigureAwait(false);
         }
 #endif
 
-        private static InfoCommitRemoto TentarConsultarCommitViaAtom(string nomeRepo, string nomeBranch)
+        private static async Task<InfoCommitRemoto> TentarConsultarCommitViaAtomAsync(
+            string nomeRepo, string nomeBranch, CancellationToken ct)
         {
             try
             {
                 string url = $"https://github.com/{AppConfig.GitHubUsuario}/{nomeRepo}/commits/{nomeBranch}.atom";
-                using (var client = CriarWebClient())
+                string xml = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 18, maxRetries: 2, cancellationToken: ct).ConfigureAwait(false);
+                var entradas = ExtrairEntradasAtom(xml);
+                if (entradas.Count == 0 || string.IsNullOrEmpty(entradas[0].Sha))
+                    return null;
+
+                var maisRecente = entradas[0];
+                return new InfoCommitRemoto
                 {
-                    string xml = client.DownloadString(url);
-                    var entradas = ExtrairEntradasAtom(xml);
-                    if (entradas.Count == 0)
-                        return null;
-
-                    var maisRecente = entradas[0];
-                    if (string.IsNullOrEmpty(maisRecente.Sha))
-                        return null;
-
-                    return new InfoCommitRemoto
-                    {
-                        Sucesso = true,
-                        CommitSha = maisRecente.Sha,
-                        TreeSha = maisRecente.Sha, // A API /git/trees/{commitSha} e o /archive/{commitSha}.zip aceitam CommitSha diretamente
-                        CommitCurto = maisRecente.Sha.Length >= 7 ? maisRecente.Sha.Substring(0, 7) : maisRecente.Sha,
-                        Mensagem = maisRecente.Titulo ?? "",
-                        DataLocal = maisRecente.DataLocal
-                    };
-                }
+                    Sucesso = true,
+                    CommitSha = maisRecente.Sha,
+                    TreeSha = maisRecente.Sha,
+                    CommitCurto = maisRecente.Sha.Length >= 7 ? maisRecente.Sha.Substring(0, 7) : maisRecente.Sha,
+                    Mensagem = maisRecente.Titulo ?? "",
+                    DataLocal = maisRecente.DataLocal,
+                    DataConfiavel = maisRecente.DataConfiavel
+                };
             }
-            catch
-            {
-                return null;
-            }
+            catch { return null; }
         }
 
-        private static InfoCommitRemoto TentarConsultarCommitViaInfoRefs(string nomeRepo, string nomeBranch)
+        private static async Task<InfoCommitRemoto> TentarConsultarCommitViaInfoRefsAsync(
+            string nomeRepo, string nomeBranch, CancellationToken ct)
         {
             try
             {
                 string url = $"https://github.com/{AppConfig.GitHubUsuario}/{nomeRepo}.git/info/refs?service=git-upload-pack";
-                using (var client = CriarWebClient("git/2.40.0"))
+                string texto = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 15, maxRetries: 2, userAgentOverride: "git/2.40.0", cancellationToken: ct).ConfigureAwait(false);
+                string refAlvo = "refs/heads/" + nomeBranch;
+
+                var m = Regex.Match(
+                    texto,
+                    @"([0-9a-f]{40})\s+" + Regex.Escape(refAlvo) + @"(?:\0|\r|\n|$)",
+                    RegexOptions.IgnoreCase);
+
+                if (!m.Success)
                 {
-                    string texto = client.DownloadString(url);
-                    string refAlvo = "refs/heads/" + nomeBranch;
-
-                    var m = Regex.Match(
+                    m = Regex.Match(
                         texto,
-                        @"([0-9a-f]{40})\s+" + Regex.Escape(refAlvo) + @"(?:\0|\r|\n|$)",
+                        @"([0-9a-f]{40})\s+HEAD(?:\0|\r|\n|\s)",
                         RegexOptions.IgnoreCase);
-
-                    if (!m.Success)
-                    {
-                        m = Regex.Match(
-                            texto,
-                            @"([0-9a-f]{40})\s+HEAD(?:\0|\r|\n|\s)",
-                            RegexOptions.IgnoreCase);
-                    }
-
-                    if (!m.Success)
-                        return null;
-
-                    string sha = m.Groups[1].Value.ToLowerInvariant();
-                    return new InfoCommitRemoto
-                    {
-                        Sucesso = true,
-                        CommitSha = sha,
-                        TreeSha = sha,
-                        CommitCurto = sha.Substring(0, 7),
-                        Mensagem = "Última atualização do repositório",
-                        DataLocal = DateTimeOffset.Now
-                    };
                 }
+
+                if (!m.Success)
+                    return null;
+
+                string sha = m.Groups[1].Value.ToLowerInvariant();
+                return new InfoCommitRemoto
+                {
+                    Sucesso = true,
+                    CommitSha = sha,
+                    TreeSha = sha,
+                    CommitCurto = sha.Substring(0, 7),
+                    Mensagem = "Última atualização do repositório",
+                    DataLocal = DateTimeOffset.Now,
+                    DataConfiavel = false
+                };
             }
-            catch
-            {
-                return null;
-            }
+            catch { return null; }
         }
 
-        private static InfoCommitRemoto ConsultarCommitViaApiRest(string nomeRepo, string nomeBranch)
+        private static async Task<InfoCommitRemoto> ConsultarCommitViaApiRestAsync(
+            string nomeRepo, string nomeBranch, CancellationToken ct)
         {
             try
             {
                 string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/commits/{nomeBranch}";
-                using (var client = CriarWebClient())
+                string json = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 20, maxRetries: 1, cancellationToken: ct).ConfigureAwait(false);
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+
+                string sha = ObterString(root, "sha");
+                var commitObj = ObterDict(root, "commit");
+                var treeObj = ObterDict(commitObj, "tree");
+                var committerObj = ObterDict(commitObj, "committer");
+
+                string treeSha = ObterString(treeObj, "sha");
+                string dataUtc = ObterString(committerObj, "date");
+                string msg = (ObterString(commitObj, "message") ?? "").Split('\n')[0].Trim();
+
+                if (string.IsNullOrEmpty(sha) || string.IsNullOrEmpty(treeSha))
+                    return new InfoCommitRemoto { Sucesso = false, Erro = "Resposta incompleta do GitHub." };
+
+                DateTimeOffset dataLocal = DateTimeOffset.Parse(
+                    dataUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal).ToLocalTime();
+
+                return new InfoCommitRemoto
                 {
-                    string json = client.DownloadString(url);
-                    var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                    var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
-
-                    string sha = ObterString(root, "sha");
-                    var commitObj = ObterDict(root, "commit");
-                    var treeObj = ObterDict(commitObj, "tree");
-                    var committerObj = ObterDict(commitObj, "committer");
-
-                    string treeSha = ObterString(treeObj, "sha");
-                    string dataUtc = ObterString(committerObj, "date");
-                    string msg = (ObterString(commitObj, "message") ?? "").Split('\n')[0].Trim();
-
-                    if (string.IsNullOrEmpty(sha) || string.IsNullOrEmpty(treeSha))
-                        return new InfoCommitRemoto { Sucesso = false, Erro = "Resposta incompleta do GitHub." };
-
-                    DateTimeOffset dataLocal = DateTimeOffset.Parse(
-                        dataUtc, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal).ToLocalTime();
-
-                    return new InfoCommitRemoto
-                    {
-                        Sucesso = true,
-                        CommitSha = sha,
-                        TreeSha = treeSha,
-                        CommitCurto = sha.Length >= 7 ? sha.Substring(0, 7) : sha,
-                        Mensagem = msg,
-                        DataLocal = dataLocal
-                    };
-                }
+                    Sucesso = true,
+                    CommitSha = sha,
+                    TreeSha = treeSha,
+                    CommitCurto = sha.Length >= 7 ? sha.Substring(0, 7) : sha,
+                    Mensagem = msg,
+                    DataLocal = dataLocal,
+                    DataConfiavel = true
+                };
             }
-            catch (WebException ex)
+            catch (HttpRequestException ex)
             {
-                if (ex.Response is HttpWebResponse resp && (int)resp.StatusCode == 403)
+                if (ex.Message.IndexOf("403", StringComparison.OrdinalIgnoreCase) >= 0)
                     return new InfoCommitRemoto { Sucesso = false, Erro = "Limite temporário de consultas do GitHub." };
-                if (ex.Response is HttpWebResponse resp404 && (int)resp404.StatusCode == 404)
+                if (ex.Message.IndexOf("404", StringComparison.OrdinalIgnoreCase) >= 0)
                     return new InfoCommitRemoto { Sucesso = false, Erro = "Repositório ou branch não encontrados." };
-
                 return new InfoCommitRemoto { Sucesso = false, Erro = "Sem conexão com a internet." };
             }
             catch (Exception ex)
@@ -351,80 +484,69 @@ namespace RepoModManager
             string shaAntigo,
             string shaNovo,
             string repo = AppConfig.GitHubRepo,
-            string branch = AppConfig.GitHubBranch)
+            string branch = AppConfig.GitHubBranch,
+            CancellationToken ct = default(CancellationToken))
         {
             string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
             string nomeBranch = string.IsNullOrEmpty(branch) ? AppConfig.GitHubBranch : branch;
+            var resumo = new ResumoCommits();
 
-            return await Task.Run(() =>
+            try
             {
-                var resumo = new ResumoCommits();
-
-                // 1) Tenta ler diretamente do feed Atom (sem consumir cota da API REST)
-                try
+                string urlAtom = $"https://github.com/{AppConfig.GitHubUsuario}/{nomeRepo}/commits/{nomeBranch}.atom";
+                string xml = await HttpDownloadService.GetStringAsync(urlAtom, timeoutSeconds: 18, maxRetries: 1, cancellationToken: ct).ConfigureAwait(false);
+                var entradas = ExtrairEntradasAtom(xml);
+                if (entradas.Count > 0)
                 {
-                    string urlAtom = $"https://github.com/{AppConfig.GitHubUsuario}/{nomeRepo}/commits/{nomeBranch}.atom";
-                    using (var client = CriarWebClient())
+                    bool encontrouAntigo = false;
+                    foreach (var e in entradas)
                     {
-                        string xml = client.DownloadString(urlAtom);
-                        var entradas = ExtrairEntradasAtom(xml);
-                        if (entradas.Count > 0)
+                        if (!string.IsNullOrEmpty(shaAntigo) &&
+                            string.Equals(e.Sha, shaAntigo, StringComparison.OrdinalIgnoreCase))
                         {
-                            bool encontrouAntigo = false;
-                            foreach (var e in entradas)
-                            {
-                                if (!string.IsNullOrEmpty(shaAntigo) &&
-                                    string.Equals(e.Sha, shaAntigo, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    encontrouAntigo = true;
-                                    break;
-                                }
-
-                                if (!string.IsNullOrEmpty(e.Titulo))
-                                    resumo.Mensagens.Add(e.Titulo);
-                            }
-
-                            if (encontrouAntigo && resumo.Mensagens.Count > 0)
-                            {
-                                resumo.TotalCommits = resumo.Mensagens.Count;
-                                resumo.Sucesso = true;
-                                return resumo;
-                            }
+                            encontrouAntigo = true;
+                            break;
                         }
+
+                        if (!string.IsNullOrEmpty(e.Titulo))
+                            resumo.Mensagens.Add(e.Titulo);
+                    }
+
+                    if (encontrouAntigo && resumo.Mensagens.Count > 0)
+                    {
+                        resumo.TotalCommits = resumo.Mensagens.Count;
+                        resumo.Sucesso = true;
+                        return resumo;
                     }
                 }
-                catch { }
+            }
+            catch { }
 
-                // 2) Fallback: API /compare/
-                resumo.Mensagens.Clear();
-                try
+            resumo.Mensagens.Clear();
+            try
+            {
+                string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/compare/{shaAntigo}...{shaNovo}";
+                string json = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 18, maxRetries: 1, cancellationToken: ct).ConfigureAwait(false);
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                object[] commits = ObterArray(root, "commits");
+
+                if (commits != null)
                 {
-                    string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/compare/{shaAntigo}...{shaNovo}";
-                    using (var client = CriarWebClient())
+                    resumo.TotalCommits = commits.Length;
+                    for (int i = commits.Length - 1; i >= 0; i--)
                     {
-                        string json = client.DownloadString(url);
-                        var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                        var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
-                        object[] commits = ObterArray(root, "commits");
-
-                        if (commits != null)
-                        {
-                            resumo.TotalCommits = commits.Length;
-                            for (int i = commits.Length - 1; i >= 0; i--)
-                            {
-                                var item = commits[i] as Dictionary<string, object>;
-                                var commitObj = ObterDict(item, "commit");
-                                string msg = (ObterString(commitObj, "message") ?? "").Split('\n')[0].Trim();
-                                if (!string.IsNullOrEmpty(msg))
-                                    resumo.Mensagens.Add(msg);
-                            }
-                            resumo.Sucesso = true;
-                        }
+                        var item = commits[i] as Dictionary<string, object>;
+                        var commitObj = ObterDict(item, "commit");
+                        string msg = (ObterString(commitObj, "message") ?? "").Split('\n')[0].Trim();
+                        if (!string.IsNullOrEmpty(msg))
+                            resumo.Mensagens.Add(msg);
                     }
+                    resumo.Sucesso = true;
                 }
-                catch { }
-                return resumo;
-            });
+            }
+            catch { }
+            return resumo;
         }
 
         // ============================================================
@@ -436,28 +558,26 @@ namespace RepoModManager
             string repo = AppConfig.GitHubRepo,
             bool permitirFallbackZip = true,
             Action<string> aoAvisoFallback = null,
-            Action<int, bool> aoProgressoZip = null)
+            Action<int, bool> aoProgressoZip = null,
+            CancellationToken ct = default(CancellationToken))
         {
             string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
 
-            // 1) Cache em disco (um commit Git é imutável -> 0 requisições HTTP!)
             var doCache = TentarLerArvoreDoCache(nomeRepo, treeOuCommitSha);
             if (doCache != null && doCache.Sucesso)
                 return doCache;
 
-            // 2) Tenta API REST git/trees (no máximo 1 vez por commit novo)
-            var viaApi = await Task.Run(() => ConsultarArvoreViaApiRest(treeOuCommitSha, nomeRepo));
+            var viaApi = await ConsultarArvoreViaApiRestAsync(treeOuCommitSha, nomeRepo, ct).ConfigureAwait(false);
             if (viaApi.Sucesso)
             {
                 SalvarArvoreNoCache(nomeRepo, treeOuCommitSha, viaApi);
                 return viaApi;
             }
 
-            // 3) Fallback automático sem limite via ZIP do commit (codeload.github.com)
             if (permitirFallbackZip && !string.IsNullOrEmpty(treeOuCommitSha))
             {
                 aoAvisoFallback?.Invoke("API do GitHub no limite temporário; obtendo arquivos pelo modo direto (sem limite)...");
-                var viaZip = await ConstruirArvoreViaZipDiretoAsync(treeOuCommitSha, nomeRepo, aoProgressoZip);
+                var viaZip = await ConstruirArvoreViaZipDiretoAsync(treeOuCommitSha, nomeRepo, aoProgressoZip, ct).ConfigureAwait(false);
                 if (viaZip != null && viaZip.Sucesso)
                 {
                     SalvarArvoreNoCache(nomeRepo, treeOuCommitSha, viaZip);
@@ -468,7 +588,8 @@ namespace RepoModManager
             return viaApi;
         }
 
-        private static ResultadoArvore ConsultarArvoreViaApiRest(string treeOuCommitSha, string nomeRepo)
+        private static async Task<ResultadoArvore> ConsultarArvoreViaApiRestAsync(
+            string treeOuCommitSha, string nomeRepo, CancellationToken ct)
         {
             var resultado = new ResultadoArvore();
             InfoInstaladorRemoto exeNaPasta = null;
@@ -478,41 +599,38 @@ namespace RepoModManager
             try
             {
                 string url = $"https://api.github.com/repos/{AppConfig.GitHubUsuario}/{nomeRepo}/git/trees/{treeOuCommitSha}?recursive=1";
-                using (var client = CriarWebClient())
+                string json = await HttpDownloadService.GetStringAsync(url, timeoutSeconds: 25, maxRetries: 1, cancellationToken: ct).ConfigureAwait(false);
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+
+                resultado.Truncada = ObterBool(root, "truncated");
+                object[] itens = ObterArray(root, "tree");
+                if (itens == null) return resultado;
+
+                foreach (object obj in itens)
                 {
-                    string json = client.DownloadString(url);
-                    var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-                    var root = serializer.DeserializeObject(json) as Dictionary<string, object>;
+                    var item = obj as Dictionary<string, object>;
+                    if (!string.Equals(ObterString(item, "type"), "blob", StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-                    resultado.Truncada = ObterBool(root, "truncated");
-                    object[] itens = ObterArray(root, "tree");
-                    if (itens == null) return resultado;
+                    string path = ObterString(item, "path");
+                    string sha = ObterString(item, "sha");
 
-                    foreach (object obj in itens)
-                    {
-                        var item = obj as Dictionary<string, object>;
-                        if (!string.Equals(ObterString(item, "type"), "blob", StringComparison.OrdinalIgnoreCase))
-                            continue;
+                    if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(sha)) continue;
 
-                        string path = ObterString(item, "path");
-                        string sha = ObterString(item, "sha");
-
-                        if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(sha)) continue;
-
-                        if (RegistrarItemNaArvore(path, sha, resultado.ArquivosMod, ref exeNaPasta, ref exeNaRaiz, ref largeFilesJsonSha))
-                            continue;
-                    }
-
-                    resultado.Instalador = exeNaPasta ?? exeNaRaiz;
-                    resultado.LargeFilesJsonSha = largeFilesJsonSha;
-                    resultado.Sucesso = resultado.ArquivosMod.Count > 0 || resultado.Instalador != null;
+                    RegistrarItemNaArvore(path, sha, resultado.ArquivosMod, ref exeNaPasta, ref exeNaRaiz, ref largeFilesJsonSha);
                 }
+
+                resultado.Instalador = exeNaPasta ?? exeNaRaiz;
+                resultado.LargeFilesJsonSha = largeFilesJsonSha;
+                resultado.Sucesso = resultado.ArquivosMod.Count > 0 || resultado.Instalador != null;
             }
-            catch (WebException ex)
+            catch (HttpRequestException ex)
             {
-                if (ex.Response is HttpWebResponse resp && (int)resp.StatusCode == 403)
+                if (ex.Message.IndexOf("403", StringComparison.OrdinalIgnoreCase) >= 0)
                     resultado.AtingiuLimiteApi = true;
             }
+            catch (OperationCanceledException) { throw; }
             catch { }
 
             return resultado;
@@ -521,7 +639,8 @@ namespace RepoModManager
         private static async Task<ResultadoArvore> ConstruirArvoreViaZipDiretoAsync(
             string commitSha,
             string nomeRepo,
-            Action<int, bool> aoProgressoZip)
+            Action<int, bool> aoProgressoZip,
+            CancellationToken ct)
         {
             string chave = nomeRepo + "|" + commitSha;
             string zipCache = ObterCaminhoZipCache(nomeRepo, commitSha);
@@ -532,19 +651,7 @@ namespace RepoModManager
                 {
                     LimparZipsCacheAntigos(nomeRepo, zipCache);
                     string urlZip = ObterUrlZipCommit(commitSha, nomeRepo);
-                    string zipParcial = zipCache + ".part";
-                    if (File.Exists(zipParcial))
-                    {
-                        try { File.Delete(zipParcial); } catch { }
-                    }
-
-                    await BaixarArquivoAsync(urlZip, zipParcial, aoProgressoZip);
-
-                    if (File.Exists(zipCache))
-                    {
-                        try { File.Delete(zipCache); } catch { }
-                    }
-                    File.Move(zipParcial, zipCache);
+                    await BaixarArquivoAsync(urlZip, zipCache, aoProgressoZip, ct).ConfigureAwait(false);
                 }
 
                 lock (CacheLock)
@@ -552,15 +659,12 @@ namespace RepoModManager
                     CacheZipPorChave[chave] = zipCache;
                 }
 
-                return await Task.Run(() => LerArvoreDeZipLocal(zipCache));
+                return await Task.Run(() => LerArvoreDeZipLocal(zipCache), ct).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) { throw; }
             catch
             {
-                try
-                {
-                    if (File.Exists(zipCache)) File.Delete(zipCache);
-                }
-                catch { }
+                try { if (File.Exists(zipCache)) File.Delete(zipCache); } catch { }
                 return null;
             }
         }
@@ -660,12 +764,13 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // 4. CHECAGEM DIRETA DO INSTALADOR VIA RAW (300 KB, 0 API CALLS)
+        // 4. CHECAGEM DIRETA DO INSTALADOR VIA RAW (0 API CALLS)
         // ============================================================
 #if !STORE_BUILD
         public static async Task<InfoInstaladorRemoto> ConsultarInstaladorDiretoRawAsync(
             string commitSha,
-            string repo = AppConfig.GitHubRepo)
+            string repo = AppConfig.GitHubRepo,
+            CancellationToken ct = default(CancellationToken))
         {
             if (string.IsNullOrEmpty(commitSha))
                 return null;
@@ -681,7 +786,7 @@ namespace RepoModManager
             {
                 try
                 {
-                    byte[] bytes = await BaixarArquivoRawAsync(commitSha, rel, nomeRepo);
+                    byte[] bytes = await BaixarArquivoRawAsync(commitSha, rel, nomeRepo, ct).ConfigureAwait(false);
                     if (bytes != null && bytes.Length >= 4096 && bytes[0] == 0x4D && bytes[1] == 0x5A)
                     {
                         return new InfoInstaladorRemoto
@@ -700,58 +805,39 @@ namespace RepoModManager
 #endif
 
         // ============================================================
-        // 5. DOWNLOAD DE ARQUIVOS E REAPROVEITAMENTO DO ZIP EM CACHE
+        // 5. DOWNLOAD UNIFICADO VIA HttpDownloadService
         // ============================================================
         public static async Task<byte[]> BaixarArquivoRawAsync(
             string commitSha,
             string caminhoRelativo,
-            string repo = AppConfig.GitHubRepo)
+            string repo = AppConfig.GitHubRepo,
+            CancellationToken ct = default(CancellationToken))
         {
             string url = ObterUrlArquivoRaw(commitSha, caminhoRelativo, repo);
-            using (var client = CriarWebClient())
-            {
-                return await client.DownloadDataTaskAsync(new Uri(url));
-            }
+            return await HttpDownloadService.GetBytesAsync(url, timeoutSeconds: 35, maxRetries: 3, cancellationToken: ct).ConfigureAwait(false);
         }
 
         public static async Task ObterOuBaixarZipCommitAsync(
             string commitSha,
             string repo,
             string destino,
-            Action<int, bool> aoProgresso)
+            Action<int, bool> aoProgresso,
+            CancellationToken ct = default(CancellationToken))
         {
-            string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
-            string chave = nomeRepo + "|" + commitSha;
-            string emCache = null;
-
-            lock (CacheLock)
-            {
-                CacheZipPorChave.TryGetValue(chave, out emCache);
-            }
-
-            if (string.IsNullOrEmpty(emCache))
-            {
-                string candidato = ObterCaminhoZipCache(nomeRepo, commitSha);
-                if (File.Exists(candidato) && new FileInfo(candidato).Length >= 256)
-                    emCache = candidato;
-            }
-
-            if (!string.IsNullOrEmpty(emCache) && File.Exists(emCache))
-            {
-                aoProgresso?.Invoke(100, false);
-                await Task.Run(() => File.Copy(emCache, destino, true));
-                return;
-            }
-
-            string urlZip = ObterUrlZipCommit(commitSha, nomeRepo);
-            await BaixarArquivoAsync(urlZip, destino, aoProgresso);
+            await ObterOuBaixarZipCommitComTelemetriaAsync(
+                commitSha,
+                repo,
+                destino,
+                (pct, ind, rec, tot, bps) => aoProgresso?.Invoke(pct, ind),
+                ct).ConfigureAwait(false);
         }
 
         public static async Task ObterOuBaixarZipCommitComTelemetriaAsync(
             string commitSha,
             string repo,
             string destino,
-            Action<int, bool, long, long, double> aoProgresso)
+            Action<int, bool, long, long, double> aoProgresso,
+            CancellationToken ct = default(CancellationToken))
         {
             string nomeRepo = string.IsNullOrEmpty(repo) ? AppConfig.GitHubRepo : repo;
             string chave = nomeRepo + "|" + commitSha;
@@ -773,83 +859,42 @@ namespace RepoModManager
             {
                 long tam = new FileInfo(emCache).Length;
                 aoProgresso?.Invoke(100, false, tam, tam, 0);
-                await Task.Run(() => File.Copy(emCache, destino, true));
+                await Task.Run(() => File.Copy(emCache, destino, true), ct).ConfigureAwait(false);
                 return;
             }
 
             string urlZip = ObterUrlZipCommit(commitSha, nomeRepo);
-            await BaixarArquivoComTelemetriaAsync(urlZip, destino, aoProgresso);
+            await BaixarArquivoComTelemetriaAsync(urlZip, destino, aoProgresso, ct).ConfigureAwait(false);
         }
 
         public static async Task BaixarArquivoComTelemetriaAsync(
             string url,
             string destino,
-            Action<int, bool, long, long, double> aoProgresso)
+            Action<int, bool, long, long, double> aoProgresso,
+            CancellationToken ct = default(CancellationToken))
         {
-            var tcs = new TaskCompletionSource<bool>();
-
-            using (var client = CriarWebClient())
-            {
-                var swIntervalo = Stopwatch.StartNew();
-                var swTotal = Stopwatch.StartNew();
-
-                client.DownloadProgressChanged += (s, e) =>
-                {
-                    if (swIntervalo.ElapsedMilliseconds < 180 && e.ProgressPercentage < 100)
-                        return;
-                    swIntervalo.Restart();
-
-                    double seg = Math.Max(0.1, swTotal.Elapsed.TotalSeconds);
-                    double bps = e.BytesReceived / seg;
-
-                    if (e.TotalBytesToReceive > 0)
-                        aoProgresso?.Invoke(Math.Min(100, e.ProgressPercentage), false, e.BytesReceived, e.TotalBytesToReceive, bps);
-                    else
-                        aoProgresso?.Invoke(0, true, e.BytesReceived, 0, bps);
-                };
-
-                client.DownloadFileCompleted += (s, e) =>
-                {
-                    if (e.Error != null) tcs.TrySetException(e.Error);
-                    else if (e.Cancelled) tcs.TrySetCanceled();
-                    else tcs.TrySetResult(true);
-                };
-
-                client.DownloadFileAsync(new Uri(url), destino);
-                await tcs.Task;
-            }
+            await HttpDownloadService.DownloadFileAsync(
+                url,
+                destino,
+                info => aoProgresso?.Invoke(info.Percent, info.Indeterminate, info.BytesReceived, info.TotalBytes, info.BytesPerSecond),
+                idleTimeoutSeconds: 45,
+                maxRetries: 3,
+                cancellationToken: ct).ConfigureAwait(false);
         }
 
-        public static async Task BaixarArquivoAsync(string url, string destino, Action<int, bool> aoProgresso)
+        public static async Task BaixarArquivoAsync(
+            string url,
+            string destino,
+            Action<int, bool> aoProgresso,
+            CancellationToken ct = default(CancellationToken))
         {
-            var tcs = new TaskCompletionSource<bool>();
-
-            using (var client = CriarWebClient())
-            {
-                var cronometro = Stopwatch.StartNew();
-
-                client.DownloadProgressChanged += (s, e) =>
-                {
-                    if (cronometro.ElapsedMilliseconds < 150 && e.ProgressPercentage < 100)
-                        return;
-                    cronometro.Restart();
-
-                    if (e.TotalBytesToReceive > 0)
-                        aoProgresso?.Invoke(Math.Min(100, e.ProgressPercentage), false);
-                    else
-                        aoProgresso?.Invoke(0, true);
-                };
-
-                client.DownloadFileCompleted += (s, e) =>
-                {
-                    if (e.Error != null) tcs.TrySetException(e.Error);
-                    else if (e.Cancelled) tcs.TrySetCanceled();
-                    else tcs.TrySetResult(true);
-                };
-
-                client.DownloadFileAsync(new Uri(url), destino);
-                await tcs.Task;
-            }
+            await HttpDownloadService.DownloadFileAsync(
+                url,
+                destino,
+                info => aoProgresso?.Invoke(info.Percent, info.Indeterminate),
+                idleTimeoutSeconds: 45,
+                maxRetries: 3,
+                cancellationToken: ct).ConfigureAwait(false);
         }
 
         // ============================================================
@@ -897,11 +942,11 @@ namespace RepoModManager
                 if (!File.Exists(caminho)) return null;
 
                 var resultado = new ResultadoArvore { VeioDoCacheOuZip = true };
-                bool formatoV3 = false;
+                bool formatoV4 = false;
                 foreach (string linha in File.ReadAllLines(caminho, Encoding.UTF8))
                 {
                     if (string.IsNullOrWhiteSpace(linha)) continue;
-                    if (linha == "V3") { formatoV3 = true; continue; }
+                    if (linha == "V4") { formatoV4 = true; continue; }
                     if (linha.StartsWith("LARGEJSON|", StringComparison.Ordinal))
                     {
                         resultado.LargeFilesJsonSha = linha.Substring("LARGEJSON|".Length).Trim();
@@ -927,12 +972,13 @@ namespace RepoModManager
                     if (linha.StartsWith("FILE|", StringComparison.Ordinal))
                     {
                         string[] p = linha.Split('|');
-                        if (p.Length >= 3 && !string.IsNullOrEmpty(p[1]) && !string.IsNullOrEmpty(p[2]))
+                        if (p.Length >= 3 && !string.IsNullOrEmpty(p[1]) && !string.IsNullOrEmpty(p[2]) &&
+                            !SyncConfigService.DeveIgnorarNoModpack(p[1]))
                             resultado.ArquivosMod[p[1]] = p[2];
                     }
                 }
 
-                if (!formatoV3) return null;
+                if (!formatoV4) return null;
                 resultado.Sucesso = resultado.ArquivosMod.Count > 0 || resultado.Instalador != null;
                 return resultado.Sucesso ? resultado : null;
             }
@@ -952,7 +998,6 @@ namespace RepoModManager
                 Directory.CreateDirectory(PastaCacheArvores);
                 string caminho = ObterCaminhoCacheArvore(nomeRepo, sha);
 
-                // Remove caches de commits antigos do mesmo repositório
                 string repoLimpo = Regex.Replace(nomeRepo ?? "repo", @"[^a-zA-Z0-9_\-]", "_");
                 foreach (string antigo in Directory.GetFiles(PastaCacheArvores, $"{repoLimpo}_*.txt"))
                 {
@@ -963,7 +1008,7 @@ namespace RepoModManager
                 }
 
                 var linhas = new List<string>(arvore.ArquivosMod.Count + 4);
-                linhas.Add("V3");
+                linhas.Add("V4");
                 if (!string.IsNullOrEmpty(arvore.LargeFilesJsonSha))
                     linhas.Add("LARGEJSON|" + arvore.LargeFilesJsonSha);
 #if !STORE_BUILD
@@ -984,13 +1029,14 @@ namespace RepoModManager
         }
 
         // ============================================================
-        // PARSER LEVE DO FEED ATOM DO GITHUB (SEM LIBS EXTERNAS)
+        // PARSER LEVE DO FEED ATOM DO GITHUB
         // ============================================================
         private sealed class EntradaAtom
         {
             public string Sha;
             public string Titulo;
             public DateTimeOffset DataLocal;
+            public bool DataConfiavel;
         }
 
         private static List<EntradaAtom> ExtrairEntradasAtom(string xml)
@@ -1013,6 +1059,7 @@ namespace RepoModManager
 
                 string titulo = mTitle.Success ? DecodificarXml(mTitle.Groups[1].Value).Trim() : "";
                 DateTimeOffset dataLocal = DateTimeOffset.Now;
+                bool dataConfiavel = false;
                 if (mUpdated.Success && DateTimeOffset.TryParse(
                     mUpdated.Groups[1].Value.Trim(),
                     CultureInfo.InvariantCulture,
@@ -1020,13 +1067,15 @@ namespace RepoModManager
                     out DateTimeOffset parsed))
                 {
                     dataLocal = parsed.ToLocalTime();
+                    dataConfiavel = true;
                 }
 
                 lista.Add(new EntradaAtom
                 {
                     Sha = mSha.Groups[1].Value.ToLowerInvariant(),
                     Titulo = titulo,
-                    DataLocal = dataLocal
+                    DataLocal = dataLocal,
+                    DataConfiavel = dataConfiavel
                 });
             }
 
@@ -1044,9 +1093,6 @@ namespace RepoModManager
                     .Replace("&apos;", "'");
         }
 
-        // ============================================================
-        // AUXILIARES JSON (SEM LIBS EXTERNAS)
-        // ============================================================
         private static Dictionary<string, object> ObterDict(Dictionary<string, object> d, string chave)
         {
             if (d != null && d.TryGetValue(chave, out object v))

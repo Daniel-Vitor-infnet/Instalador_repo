@@ -54,7 +54,7 @@ namespace RepoModManager
 
                 try
                 {
-                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                    SettingsMigration.MigrateIfNeeded();
                     Application.EnableVisualStyles();
                     Application.SetCompatibleTextRenderingDefault(false);
 
@@ -141,6 +141,9 @@ namespace RepoModManager
         public const string PastaCheckPublicPrivado = "Privado"; // Legado (mantido só para migração segura)
         public const string PastaModsPrivados = "_Mods_Privados";
         public const string ArquivoListaPublico = "Publico.txt";
+        public const string PastaModsDesativados = "_Mods_Desativados";
+        public const string ArquivoCatalogoMods = "mods_catalog.json";
+        public const string ArquivoModsDesativados = "disabled_mods.txt";
         public const string ArquivoNetRules = "net_rules.dat";
         public const string ArquivoConfigPreservadaReset = "camerin.REPOLAST.cfg";
         public const string ArquivoEstado = "estado.txt";
@@ -216,6 +219,11 @@ namespace RepoModManager
         public static readonly string CaminhoNetRulesGlobal = Path.Combine(
             PastaDadosAppLocal,
             "net_rules.dat"
+        );
+
+        public static readonly string CaminhoCatalogoModsCache = Path.Combine(
+            PastaDadosAppLocal,
+            "mods_catalog_cache.json"
         );
 
 #if !STORE_BUILD
@@ -378,7 +386,7 @@ namespace RepoModManager
 
         public static readonly HashSet<string> ArquivosIgnoradosRepo = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".gitignore", ".gitattributes", "README.md", "LICENSE", ArquivoManifestoGrandes
+            ".gitignore", ".gitattributes", "README.md", "LICENSE", "PRIVACIDADE.md", ArquivoManifestoGrandes
         };
 
         private static string ObterVersaoDoProjeto()

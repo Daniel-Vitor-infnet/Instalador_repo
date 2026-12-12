@@ -82,10 +82,7 @@ namespace RepoModManager
                 return rel;
             }
 
-            // 1. Contrato pack_manifest.json
             PackManifest manifest = AuditarPackManifest(p, rel);
-
-            // 2. Regras de LogsConfig.txt e NoobPerformeConfig.txt contra BepInEx\config
             AuditarArquivoRegrasCfg(p, p.LogsConfigTxt, "LOGS", "LogsConfig.txt", obrigatorio: false, rel);
 
             string perfPath = p.ResolverNoobPerformeConfigTxt();
@@ -96,16 +93,10 @@ namespace RepoModManager
             }
             AuditarArquivoRegrasCfg(p, perfPath, "PERFORME", Path.GetFileName(perfPath), obrigatorio: false, rel);
 
-            // 3. Perfis Gráficos (BepInEx\grafico\*)
             AuditarPerfisGraficos(p, manifest, rel);
-
-            // 4. large_files.json (duplicidade ou JSON quebrado)
             AuditarLargeFilesJson(p, rel);
-
-            // 5. Plugins base limpa (baseCleanPlugins)
             AuditarPluginsBaseLimpa(p, manifest, rel);
 
-            // 6. Listas exclusivas do ADM (Publico.txt e net_rules.dat)
             if (incluirListasAdmin)
             {
                 AuditarListaPublico(p, rel);
@@ -172,7 +163,7 @@ namespace RepoModManager
                 return;
             }
 
-            var regras = LogConfigManager.LoadRules(caminhoTxt);
+            var regras = CfgRulesEngine.LoadRules(caminhoTxt);
             if (regras.Count == 0)
             {
                 rel.Add(SeveridadeAuditoria.Aviso, categoria, nomeExibicao, "Nenhuma regra válida encontrada no arquivo.");
@@ -187,13 +178,12 @@ namespace RepoModManager
 
             foreach (var r in regras)
             {
-                string cfgPath = ResolverCfgParaAuditoria(p.Config, r.FileName);
+                string cfgPath = CfgRulesEngine.ResolveCfgPathSafe(p.Config, r.FileName);
                 if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
                 {
                     string normRef = (r.FileName ?? "").Trim().Replace('/', '\\');
                     bool ehRuntimeNoob = normRef.StartsWith(@"..\NoobSupremo\", StringComparison.OrdinalIgnoreCase);
 
-                    // No repositorio Git, apenas configs customizados sao commitados; os demais o proprio jogo gera ao abrir.
                     if (ehRuntimeNoob || (ehRepoGit && ehCategoriaLogs))
                     {
                         ausentesGeradosPeloJogo++;
@@ -214,7 +204,7 @@ namespace RepoModManager
                     cacheLinhas[cfgPath] = linhas;
                 }
 
-                bool achou = ExisteChaveNoCfg(linhas, r.Section, r.Key, out bool achouSecao);
+                bool achou = BepInExCfgHelper.FindKeyLineIndex(linhas, r.Section, r.Key, out _, out bool achouSecao) >= 0;
                 if (!achou)
                 {
                     problemas++;
@@ -253,12 +243,9 @@ namespace RepoModManager
                     string dir = p.GraficoPerfilOrigem(pasta);
                     bool temArq = Directory.Exists(dir) && Directory.GetFiles(dir, "*.*", SearchOption.AllDirectories).Length > 0;
 
-                    // Batata pode operar apenas com Desempenho + NoobPerformeConfig.txt
                     if (!temArq && string.Equals(pasta, GraficoService.PerfilBatata, StringComparison.OrdinalIgnoreCase) &&
                         File.Exists(p.ResolverNoobPerformeConfigTxt()))
-                    {
                         continue;
-                    }
 
                     if (!temArq)
                     {
@@ -337,7 +324,7 @@ namespace RepoModManager
 
         private static void AuditarPluginsBaseLimpa(RepoPaths p, PackManifest manifest, RelatorioAuditoriaPack rel)
         {
-            var arquivosPlugins = ColetarRelativosPluginsEPrivados(p);
+            var arquivosPlugins = ColetarRelativos(p.Plugins, p.ModsPrivadosPlugins, p.ModsDesativadosPlugins);
             if (arquivosPlugins.Count == 0) return;
 
             int faltando = 0;
@@ -357,35 +344,45 @@ namespace RepoModManager
                     $"Plugins da base limpa verificados ({string.Join(", ", manifest.BaseCleanPlugins)}).");
         }
 
+        // #02: Usa PublicoAdminService.LerSecoes (valida Plugins e Patchers separadamente, sem falsos positivos de cabecalho)
         private static void AuditarListaPublico(RepoPaths p, RelatorioAuditoriaPack rel)
         {
             if (!File.Exists(p.ListaPublicoTxt)) return;
 
-            var entradas = SyncConfigService.LerEntradasListaPublico(p.Root);
-            if (entradas.Count == 0)
+            var sec = PublicoAdminService.LerSecoes(p.Root);
+            if (sec.TotalEntradas == 0)
             {
                 rel.Add(SeveridadeAuditoria.Aviso, "ADM", AppConfig.ArquivoListaPublico, "Publico.txt está vazio.");
                 return;
             }
 
-            var todos = ColetarRelativosPluginsEPrivados(p);
+            var todosPlugins = ColetarRelativos(p.Plugins, p.ModsPrivadosPlugins, p.ModsDesativadosPlugins);
+            var todosPatchers = ColetarRelativos(p.Patchers, p.ModsPrivadosPatchers, p.ModsDesativadosPatchers);
             int fantasmas = 0;
 
-            foreach (string ent in entradas)
+            foreach (string ent in sec.Plugins)
             {
-                var unica = new List<string> { ent };
-                bool casou = todos.Any(f => SyncConfigService.ArquivoConfirmadoParaPublico(f, unica));
-                if (!casou)
+                if (!todosPlugins.Any(f => SyncConfigService.ArquivoConfirmadoParaPublico(f, new List<string> { ent })))
                 {
                     fantasmas++;
                     rel.Add(SeveridadeAuditoria.Aviso, "ADM", AppConfig.ArquivoListaPublico,
-                        $"Entrada fantasma '{ent}': não bate com nenhum arquivo/pasta em plugins ou _Mods_Privados.");
+                        $"[Plugins] Entrada ausente no disco: '{ent}' (será ignorada silenciosamente).");
+                }
+            }
+
+            foreach (string ent in sec.Patchers)
+            {
+                if (!todosPatchers.Any(f => SyncConfigService.ArquivoConfirmadoParaPublico(f, new List<string> { ent })))
+                {
+                    fantasmas++;
+                    rel.Add(SeveridadeAuditoria.Aviso, "ADM", AppConfig.ArquivoListaPublico,
+                        $"[Patchers] Entrada ausente no disco: '{ent}' (será ignorada silenciosamente).");
                 }
             }
 
             if (fantasmas == 0)
                 rel.Add(SeveridadeAuditoria.Ok, "ADM", AppConfig.ArquivoListaPublico,
-                    $"Todas as {entradas.Count} entrada(s) de Publico.txt existem no disco.");
+                    $"Publico.txt íntegro ({sec.Plugins.Count} plugin(s), {sec.Patchers.Count} patcher(s), {sec.SomentePublico.Count} somente público).");
         }
 
         private static void AuditarConfigsTravadasAdm(RepoPaths p, RelatorioAuditoriaPack rel)
@@ -404,7 +401,7 @@ namespace RepoModManager
             int fantasmas = 0;
             foreach (var r in regras)
             {
-                string cfgPath = ResolverCfgParaAuditoria(p.Config, r.CfgFile);
+                string cfgPath = CfgRulesEngine.ResolveCfgPathSafe(p.Config, r.CfgFile);
                 if (string.IsNullOrEmpty(cfgPath) || !File.Exists(cfgPath))
                 {
                     fantasmas++;
@@ -418,67 +415,16 @@ namespace RepoModManager
                     $"Todas as {regras.Count} regra(s) de net_rules.dat são válidas (HMAC OK).");
         }
 
-        private static List<string> ColetarRelativosPluginsEPrivados(RepoPaths p)
+        private static List<string> ColetarRelativos(params string[] pastas)
         {
             var lista = new List<string>();
-            if (Directory.Exists(p.Plugins))
+            foreach (string pasta in pastas)
             {
-                foreach (string f in Directory.GetFiles(p.Plugins, "*.*", SearchOption.AllDirectories))
-                    lista.Add(GameStorageService.ObterCaminhoRelativo(p.Plugins, f));
-            }
-            if (Directory.Exists(p.ModsPrivados))
-            {
-                foreach (string f in Directory.GetFiles(p.ModsPrivados, "*.*", SearchOption.AllDirectories))
-                    lista.Add(GameStorageService.ObterCaminhoRelativo(p.ModsPrivados, f));
+                if (string.IsNullOrEmpty(pasta) || !Directory.Exists(pasta)) continue;
+                foreach (string f in Directory.GetFiles(pasta, "*.*", SearchOption.AllDirectories))
+                    lista.Add(GameStorageService.ObterCaminhoRelativo(pasta, f));
             }
             return lista;
-        }
-
-        private static string ResolverCfgParaAuditoria(string configDir, string fileName)
-        {
-            if (string.IsNullOrWhiteSpace(fileName) || string.IsNullOrWhiteSpace(configDir))
-                return null;
-
-            string norm = fileName.Trim().Replace('/', '\\').TrimStart('\\');
-            const string pref = @"BepInEx\config\";
-            if (norm.StartsWith(pref, StringComparison.OrdinalIgnoreCase))
-                norm = norm.Substring(pref.Length);
-
-            return Path.Combine(configDir, norm);
-        }
-
-        private static bool ExisteChaveNoCfg(string[] lines, string targetSection, string targetKey, out bool achouSecao)
-        {
-            achouSecao = string.IsNullOrEmpty(targetSection);
-            string currentSection = "";
-            bool filtrarSecao = !string.IsNullOrEmpty(targetSection);
-
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string trimmed = lines[i].Trim();
-                if (trimmed.Length == 0 || trimmed.StartsWith("#") || trimmed.StartsWith(";"))
-                    continue;
-
-                if (trimmed.StartsWith("[") && trimmed.EndsWith("]"))
-                {
-                    currentSection = trimmed.Substring(1, trimmed.Length - 2).Trim();
-                    if (filtrarSecao && string.Equals(currentSection, targetSection, StringComparison.OrdinalIgnoreCase))
-                        achouSecao = true;
-                    continue;
-                }
-
-                if (filtrarSecao && !string.Equals(currentSection, targetSection, StringComparison.OrdinalIgnoreCase))
-                    continue;
-
-                int eq = trimmed.IndexOf('=');
-                if (eq <= 0) continue;
-
-                string keyName = trimmed.Substring(0, eq).Trim();
-                if (string.Equals(keyName, targetKey, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-
-            return false;
         }
     }
 
